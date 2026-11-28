@@ -147,6 +147,16 @@ export function syncEntries(entries, rotations) {
     return { entries: synced, added: added.length, removed: entries.length - kept.length };
 }
 
+// setEntries = «poner en la verificación (el documento de Mongoose) sus entradas al día» (las de syncEntries), sin
+// guardarla. El arreglo se marca como cambiado: si sale igual al que había, Mongoose no lo da por cambiado y TAMPOCO ve
+// lo que se cambie después dentro de un toque, y la marca de un toque no llegaba a la base (2026-11-28: «al verificar
+// un toque se deselecciona el otro»). Así save() manda el arreglo entero, tal como esté al guardar.
+export function setEntries(verification, entries) {
+    verification.rotations = entries;
+    verification.markModified('rotations');
+    return verification;
+}
+
 
 // operatorRotations = «las rotaciones que anotó el operador»: las del turno menos las que recuperó la verificación
 export function operatorRotations(entries, rotations) {

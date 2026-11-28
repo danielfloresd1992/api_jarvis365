@@ -6,7 +6,7 @@ import {
     PASSES, CHECK_STATUSES, ORIGINS, HISTORY_ACTIONS, DELAY_KINDS,
 } from '../src/apiServises/shiftVerification/shiftVerification.schema.js';
 import {
-    secondsOfClock, operationalInstant, dayKeyOf, shiftOfRotation, isVerifiable, majorityCreator, syncEntries,
+    secondsOfClock, operationalInstant, dayKeyOf, shiftOfRotation, isVerifiable, majorityCreator, syncEntries, setEntries,
     operatorRotations, findEntry, passKey, finalCheck, checkOf, passProgress, passProblem, closeProblem, totalsOf,
     withSummary, summarizeDay, PEOPLE, historyEntry, DEFAULT_LIMIT, limitsOf, elapsedBetween, delaysOf,
     commentProblem, commentOf, commentOwnerProblem,
@@ -585,4 +585,34 @@ test('el modelo guarda los comentarios con su _id, su verificación y quién; si
     assert.ok(errors['comments.0.pass']);
     assert.ok(errors['comments.0.text']);
     assert.deepEqual(new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'day' }).comments.length, 0);
+});
+
+
+// La marca de un toque llega a la base aunque la verificación se ponga al día justo antes (controller.check llama a
+// refreshEntries y luego marca): sin setEntries, Mongoose no mandaba nada y la marca se perdía («al verificar un toque
+// se deselecciona el otro»). Sin base de datos: getChanges() es lo que save() mandaría.
+test('setEntries: tras poner la verificación al día, la marca de un toque se guarda y lo demás se queda', () => {
+    const SEGUNDO_TOQUE = '507f1f77bcf86cd799439032';
+    const verification = ShiftVerificationModel.hydrate({
+        _id: '507f1f77bcf86cd799439041', establishment: LOCAL, operationalDate: new Date('2026-11-28T00:00:00.000Z'), shift: 'day',
+        rotations: [{
+            rotation: ROTACION, origin: 'operator', first: { status: 'confirmed', note: '', checkedBy: ANA, checkedAt: new Date() }, second: null,
+            touches: [
+                { touch: TOQUE, origin: 'operator', first: null, second: null },
+                { touch: SEGUNDO_TOQUE, origin: 'operator', first: { status: 'confirmed', note: '', checkedBy: ANA, checkedAt: new Date() }, second: null },
+            ],
+        }],
+        history: [], comments: [],
+    });
+    const rotations = [{ _id: ROTACION, shift: 'day', tableNumber: '12', hourOccupies: '12:00:00', touch: [{ _id: TOQUE }, { _id: SEGUNDO_TOQUE }] }];
+
+    const { entries } = syncEntries(verification.rotations.map(entry => entry.toObject()), rotations);
+    setEntries(verification, entries);
+    findEntry(verification.rotations, ROTACION, TOQUE).touchEntry[passKey(1)] = checkOf({ status: 'confirmed' }, ANA);
+
+    const sent = verification.getChanges().$set?.rotations;
+    assert.ok(sent, 'save() manda las rotaciones');
+    assert.equal(sent[0].touches[0].first.status, 'confirmed');
+    assert.equal(sent[0].touches[1].first.status, 'confirmed', 'la del otro toque se queda');
+    assert.equal(sent[0].first.status, 'confirmed', 'la de la mesa se queda');
 });

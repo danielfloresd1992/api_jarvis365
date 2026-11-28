@@ -16,7 +16,7 @@ import {
     commentValidate, commentEditValidate, commentIdValidate,
 } from './shiftVerification.schema.js';
 import {
-    isVerifiable, majorityCreator, syncEntries, operatorRotations, findEntry, passKey, checkOf,
+    isVerifiable, majorityCreator, syncEntries, setEntries, operatorRotations, findEntry, passKey, checkOf,
     passProblem, closeProblem, totalsOf, withSummary, summarizeDay, operationalInstant, dayKeyOf, PEOPLE,
     historyEntry, limitsOf, delaysOf, commentProblem, commentOf, commentOwnerProblem, checkersOf, marksOf,
 } from './shiftVerification.lib.js';
@@ -59,12 +59,13 @@ const shiftRotations = async (establishment, operationalDate, shift) => {
 // refreshEntries = «poner la verificación al día con sus rotaciones de ahora» (syncEntries), sin guardarla: entran las
 // que acaban de nacer en Mesas y sus toques nuevos, salen las que se quitaron, y lo ya marcado se queda. Una con las
 // dos verificaciones cerradas ya no cambia. Se llama antes de enseñarla y antes de escribir en ella: con las
-// rotaciones en vivo, la verificación cambia mientras se verifica.
+// rotaciones en vivo, la verificación cambia mientras se verifica. Con setEntries: lo que se marque después dentro de
+// un toque también llega a la base.
 const refreshEntries = async (verification) => {
     if (verification.secondClosedAt) return verification;
     const rotations = await shiftRotations(verification.establishment, verification.operationalDate, verification.shift);
     const { entries } = syncEntries(verification.rotations.map(entry => (entry.toObject ? entry.toObject() : entry)), rotations);
-    verification.rotations = entries;
+    setEntries(verification, entries);
     verification.operator = majorityCreator(operatorRotations(entries, rotations)) ?? verification.operator;
     return verification;
 };
