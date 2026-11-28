@@ -1,8 +1,8 @@
 import RotationModel from './rotation.model.js';
 import LocalModel from '../local/local.model.js';
 import { rotationValidate, rotationQueryValidate, rotationTargetValidate, syncValidate, rotationRemoveValidate, rotationSummaryValidate, dayToDate } from './rotation.schema.js';
-import { applyEdit, addTouchTo, removeTouchFrom, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, PEOPLE } from './rotation.lib.js';
-import { emitRotation, emitRotationSync, emitRotationRemoved } from './rotation.socket.js';
+import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, verifiedEntryOf, VERIFIED_LOCK_MESSAGE, PEOPLE } from './rotation.lib.js';
+import { emitRotation, emitRotationSync, emitRotationRemoved, notifyOpen } from './rotation.socket.js';
 import ShiftVerificationModel from '../shiftVerification/shiftVerification.model.js';
 import { operationalDateOf } from '../dvrFailure/dvrFailure.lib.js';
 import { allowedLocalIds, canSeeLocalId, forbidden } from '../access/access.middleware.js';
@@ -16,6 +16,17 @@ const controller = {};
 
 // OPTIONS = «cómo se valida»: todos los errores juntos, y fuera lo que no esté en el esquema
 const OPTIONS = { abortEarly: false, stripUnknown: true };
+
+// lockedByVerification = «la verificación de turno ya marcó esta rotación GUARDADA» (verifiedEntryOf): ya no se corrige
+// (pedido del usuario, 2026-11-28). Una abierta sigue siendo de Mesas: estas rutas no la tocan.
+const lockedByVerification = async (rotation) => {
+    if (rotation.status === 'open') return false;
+    const verification = await ShiftVerificationModel.findOne({ 'rotations.rotation': rotation._id }).select('rotations').lean();
+    return Boolean(verifiedEntryOf(verification, rotation._id));
+};
+
+// locked = «la respuesta a una corrección de una rotación verificada»: 423, con el porqué
+const locked = (res) => res.status(423).json({ status: 423, error: 'Locked', message: VERIFIED_LOCK_MESSAGE });
 
 
 // syncContext = «lo que pone el servidor al guardar o subir una rotación de Mesas»: quién, su día operativo y, por si
@@ -261,13 +272,16 @@ controller.editRotation = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe una rotación, un proceso o un toque con ese id' });
     }
+    if (await lockedByVerification(rotation)) return locked(res);
 
     const changes = await applyEdit(rotation, id, req.body, req.session.userId);
 
-    //  Solo se guarda, y solo se avisa en vivo, si algo cambió de verdad
+    //  Solo se guarda, y solo se avisa en vivo, si algo cambió de verdad. Una abierta avisa a Mesas (notifyOpen).
     if (changes.length > 0) {
+        const open = stampServerChange(rotation, req.session.userId);
         await rotation.save();
         emitRotation('put', rotation);
+        if (open) notifyOpen(rotation);
     }
 
     await rotation.populate(PEOPLE);
@@ -292,10 +306,13 @@ controller.addTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
+    if (await lockedByVerification(rotation)) return locked(res);
 
     await addTouchTo(rotation, req.body, req.session.userId);
+    const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
     emitRotation('put', rotation);
+    if (open) notifyOpen(rotation);
 
     await rotation.populate(PEOPLE);
     return res.status(201).json(rotation);
@@ -319,13 +336,48 @@ controller.removeTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe un toque con ese id' });
     }
+    if (await lockedByVerification(rotation)) return locked(res);
 
     removeTouchFrom(rotation, id, req.session.userId);
+    const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
     emitRotation('put', rotation);
+    if (open) notifyOpen(rotation);
 
     await rotation.populate(PEOPLE);
     return res.status(200).json(rotation);
+};
+
+
+
+// POST /rotation/id=:id/process — añade un ticket a una rotación guardada (la pestaña «Registros» de Jarvis-express365)
+// Cualquiera con sesión (pedido del usuario, 2026-11-28: «que se pueda agregar desde allí»; antes, solo quien la
+// guardó). No en una ya verificada (423). Body: { ticketNumber, dishType?, orderTaking?, markedReadyOnTablet?,
+// readyInTheKitchen?, dishDelivery? }; sin número, o en un pedido para llevar, 400. Lo de en medio lo hace addProcessTo
+// (rotation.lib.js), que lo anota en `changes` con quién lo añadió. Responde 201 con la rotación entera, como el GET, y
+// avisa en vivo como una corrección ('put').
+controller.addProcess = async (req, res) => {
+
+    if (!req.session?.userId) {
+        return res.status(401).json({ status: 401, error: 'Unauthorized', message: 'Para añadir un ticket hay que iniciar sesión' });
+    }
+
+    const id = await rotationTargetValidate.validate(req.params.id);
+
+    const rotation = await RotationModel.findById(id);
+    if (!rotation) {
+        return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
+    }
+    if (await lockedByVerification(rotation)) return locked(res);
+
+    await addProcessTo(rotation, req.body, req.session.userId);
+    const open = stampServerChange(rotation, req.session.userId);
+    await rotation.save();
+    emitRotation('put', rotation);
+    if (open) notifyOpen(rotation);
+
+    await rotation.populate(PEOPLE);
+    return res.status(201).json(rotation);
 };
 
 

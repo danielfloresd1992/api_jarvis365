@@ -3,20 +3,22 @@ import ShiftVerificationModel from './shiftVerification.model.js';
 import RotationModel from '../rotation/rotation.model.js';
 import LocalModel from '../local/local.model.js';
 import VerificationSessionModel from '../verificationSession/verificationSession.model.js';
+import UserModel from '../user/user.model.js';
 import { dayToDate } from '../rotation/rotation.schema.js';
-import { addTouchTo } from '../rotation/rotation.lib.js';
-import { emitRotation } from '../rotation/rotation.socket.js';
+import { addTouchTo, stampServerChange } from '../rotation/rotation.lib.js';
+import { emitRotation, notifyOpen } from '../rotation/rotation.socket.js';
 import { guardDecision, PEOPLE as SESSION_PEOPLE } from '../verificationSession/verificationSession.lib.js';
 import { emitSession, emitVerificationSync } from '../verificationSession/verificationSession.socket.js';
+import { emitVerificationMarks } from './shiftVerification.socket.js';
 import {
-    summaryQueryValidate, openValidate, verificationIdValidate, rotationIdValidate,
+    summaryQueryValidate, marksQueryValidate, openValidate, verificationIdValidate, rotationIdValidate,
     checkValidate, recoveredRotationValidate, recoveredTouchValidate, closeValidate,
     commentValidate, commentEditValidate, commentIdValidate,
 } from './shiftVerification.schema.js';
 import {
     isVerifiable, majorityCreator, syncEntries, operatorRotations, findEntry, passKey, checkOf,
     passProblem, closeProblem, totalsOf, withSummary, summarizeDay, operationalInstant, dayKeyOf, PEOPLE,
-    historyEntry, limitsOf, delaysOf, commentProblem, commentOf, commentOwnerProblem,
+    historyEntry, limitsOf, delaysOf, commentProblem, commentOf, commentOwnerProblem, checkersOf, marksOf,
 } from './shiftVerification.lib.js';
 
 
@@ -46,14 +48,48 @@ const respond = async (res, status, verification) => {
     return res.status(status).json(withSummary(verification.toObject()));
 };
 
-// shiftRotations = «las rotaciones de mesa GUARDADAS de un local, un día operativo y un turno» (isVerifiable)
+// shiftRotations = «las rotaciones de mesa de un local, un día operativo y un turno» (isVerifiable): las guardadas
+// y TAMBIÉN las que siguen abiertas en Mesas (pedido del usuario, 2026-11-28: «que las rotaciones que están en vivo
+// también entren en la verificación»). Antes, solo las guardadas con el disquete.
 const shiftRotations = async (establishment, operationalDate, shift) => {
-    const rotations = await RotationModel.find({ establishment, operationalDate, status: { $ne: 'open' } }).select(ROTATION_FIELDS).lean();
+    const rotations = await RotationModel.find({ establishment, operationalDate }).select(ROTATION_FIELDS).lean();
     return rotations.filter(rotation => isVerifiable(rotation, shift));
+};
+
+// refreshEntries = «poner la verificación al día con sus rotaciones de ahora» (syncEntries), sin guardarla: entran las
+// que acaban de nacer en Mesas y sus toques nuevos, salen las que se quitaron, y lo ya marcado se queda. Una con las
+// dos verificaciones cerradas ya no cambia. Se llama antes de enseñarla y antes de escribir en ella: con las
+// rotaciones en vivo, la verificación cambia mientras se verifica.
+const refreshEntries = async (verification) => {
+    if (verification.secondClosedAt) return verification;
+    const rotations = await shiftRotations(verification.establishment, verification.operationalDate, verification.shift);
+    const { entries } = syncEntries(verification.rotations.map(entry => (entry.toObject ? entry.toObject() : entry)), rotations);
+    verification.rotations = entries;
+    verification.operator = majorityCreator(operatorRotations(entries, rotations)) ?? verification.operator;
+    return verification;
 };
 
 // loadVerification = «la verificación de la ruta», o null
 const loadVerification = async (req) => ShiftVerificationModel.findById(await verificationIdValidate.validate(req.params.id));
+
+// marksPayload = «las marcas de una verificación, para Mesas» (marksOf), con lo que hay que leer de la base: el
+// clientId de sus rotaciones y de sus toques, y el nombre y la foto de quien marcó
+const marksPayload = async (verification) => {
+    const entries = verification.rotations ?? [];
+    const [rotations, people] = await Promise.all([
+        RotationModel.find({ _id: { $in: entries.map(entry => entry.rotation?._id ?? entry.rotation) } }).select('clientId touch._id touch.clientId').lean(),
+        UserModel.find({ _id: { $in: checkersOf(entries) } }).select('name surName img').lean(),
+    ]);
+    return marksOf(verification, rotations, people);
+};
+
+// announceMarks = «avisar a Mesas de las marcas de esta verificación» ('verification-marks:<local>'). Sin esperarla:
+// el aviso es un extra, y si falla la marca ya está guardada.
+const announceMarks = (verification) => {
+    marksPayload(verification)
+        .then(emitVerificationMarks)
+        .catch(error => console.log('[shiftVerification] No se pudieron preparar las marcas:', error?.message ?? error));
+};
 
 
 // lockedOut = «responder 423 si quien escribe no tiene esa verificación» (la 1 o la 2): la tiene que haber tomado al
@@ -87,23 +123,46 @@ controller.getSummary = async (req, res) => {
     const operationalDate = dayToDate(day);
     const byLocal = establishment ? { establishment } : {};
 
+    //  Las abiertas en Mesas también cuentan: también se verifican (shiftRotations)
     const [rotations, verifications] = await Promise.all([
-        RotationModel.find({ ...byLocal, operationalDate, status: { $ne: 'open' } }).select('establishment shift hourOccupies date takeOut tableNumber').lean(),
+        RotationModel.find({ ...byLocal, operationalDate }).select('establishment shift hourOccupies date takeOut tableNumber').lean(),
         ShiftVerificationModel.find({ ...byLocal, operationalDate }).select('-history -delays -comments').populate(SUMMARY_VERIFIERS).lean(),
     ]);
 
-    return res.status(200).json({ day, establishments: summarizeDay(rotations, verifications) });
+    //  Quién marcó en cada verificación, con su nombre y su foto: la lista enseña cuánto verificó cada uno
+    const people = await UserModel.find({ _id: { $in: checkersOf(verifications.flatMap(verification => verification.rotations ?? [])) } })
+        .select('name surName img').lean();
+
+    return res.status(200).json({ day, establishments: summarizeDay(rotations, verifications, people) });
 };
 
 
 
-// GET /shift-verification/id=:id — la verificación entera, sin cambiarla: la pide quien la está mirando mientras
-// otra persona la trabaja, cada vez que llega su aviso en vivo ('verification-sync:<_id>')
+// GET /shift-verification/id=:id — la verificación entera, sin guardarla: la pide quien la está mirando mientras
+// otra persona la trabaja, cada vez que llega su aviso en vivo ('verification-sync:<_id>'), y el panel de quien
+// verifica cuando Mesas cambia una rotación ('rotation-sync:<local>'). Sale al día con las rotaciones de ahora
+// (refreshEntries): las que acaban de nacer en Mesas ya se ven, aunque no se guarden hasta que se marque algo.
 controller.getVerification = async (req, res) => {
 
     const verification = await loadVerification(req);
     if (!verification) return notFound(res, 'No existe esa verificación');
+    await refreshEntries(verification);
     return respond(res, 200, verification);
+};
+
+
+
+// GET /shift-verification/marks?establishment=<id>&day=AAAA-MM-DD — las marcas de un local un día, para Mesas
+// Quién verificó cada rotación y cada toque, con su foto, de las verificaciones de ese día (las de los dos turnos):
+// { establishment, day, verifications: [marksOf…] }. Mesas lo pide al abrirse y al volver la conexión; luego le
+// llegan por el socket ('verification-marks:<local>').
+controller.getMarks = async (req, res) => {
+
+    const { establishment, day } = await marksQueryValidate.validate(req.query, OPTIONS);
+    const verifications = await ShiftVerificationModel.find({ establishment, operationalDate: dayToDate(day) })
+        .select('establishment operationalDate shift rotations').lean();
+
+    return res.status(200).json({ establishment, day, verifications: await Promise.all(verifications.map(marksPayload)) });
 };
 
 
@@ -129,12 +188,7 @@ controller.openVerification = async (req, res) => {
         const verification = await ShiftVerificationModel.findOne({ establishment, operationalDate, shift })
             ?? new ShiftVerificationModel({ establishment, operationalDate, shift });
 
-        if (!verification.secondClosedAt) {
-            const rotations = await shiftRotations(establishment, operationalDate, shift);
-            const { entries } = syncEntries(verification.rotations.map(entry => entry.toObject()), rotations);
-            verification.rotations = entries;
-            verification.operator = majorityCreator(operatorRotations(entries, rotations)) ?? verification.operator;
-        }
+        await refreshEntries(verification);
 
         // created = «es la primera vez que se abre»: después de guardar, isNew ya no lo dice
         const created = verification.isNew;
@@ -166,6 +220,8 @@ controller.check = async (req, res) => {
     if (problem) return conflict(res, problem);
     if (await lockedOut(res, verification, body.pass, req.session.userId)) return undefined;
 
+    //  Al día antes de buscarla: la rotación (o el toque) puede haber nacido en Mesas después de abrir el panel
+    await refreshEntries(verification);
     const found = findEntry(verification.rotations, body.rotation, body.touch);
     if (!found) return notFound(res, body.touch ? 'Ese toque no está en esta verificación' : 'Esa rotación no está en esta verificación');
 
@@ -189,6 +245,7 @@ controller.check = async (req, res) => {
 
     await verification.save();
     emitVerificationSync(verification._id, body.pass);
+    announceMarks(verification);
     return respond(res, 200, verification);
 };
 
@@ -231,6 +288,7 @@ controller.recoverRotation = async (req, res) => {
         tableCleaning: body.tableCleaning,
     });
 
+    await refreshEntries(verification);
     verification.rotations.push({
         rotation: rotation._id,
         origin: 'verification',
@@ -241,6 +299,7 @@ controller.recoverRotation = async (req, res) => {
     await verification.save();
     emitRotation('post', rotation);
     emitVerificationSync(verification._id, body.pass);
+    announceMarks(verification);
 
     return respond(res, 201, verification);
 };
@@ -264,6 +323,7 @@ controller.recoverTouch = async (req, res) => {
     if (problem) return conflict(res, problem);
     if (await lockedOut(res, verification, body.pass, req.session.userId)) return undefined;
 
+    await refreshEntries(verification);
     const found = findEntry(verification.rotations, rotationId);
     if (!found) return notFound(res, 'Esa rotación no está en esta verificación');
     if (found.entry[passKey(body.pass)]?.status === 'notFound') return conflict(res, 'Esa rotación está marcada como que no está en el video: no lleva toques');
@@ -271,10 +331,13 @@ controller.recoverTouch = async (req, res) => {
     const rotation = await RotationModel.findById(rotationId);
     if (!rotation) return notFound(res, 'No existe esa rotación');
 
+    //  Si la rotación sigue abierta en Mesas, el toque le llega allí al momento (notifyOpen) y no lo pisa su próxima subida
     const now = new Date();
     const { pass, ...touch } = body;
     const added = await addTouchTo(rotation, { ...touch, recovered: true, createdAt: now }, req.session.userId);
+    const open = stampServerChange(rotation, req.session.userId, now);
     await rotation.save();
+    if (open) notifyOpen(rotation);
 
     found.entry.touches.push({
         touch: added._id,
@@ -293,6 +356,7 @@ controller.recoverTouch = async (req, res) => {
     await verification.save();
     emitRotation('put', rotation);
     emitVerificationSync(verification._id, pass);
+    announceMarks(verification);
 
     return respond(res, 201, verification);
 };
@@ -311,6 +375,8 @@ controller.closeVerification = async (req, res) => {
     const verification = await loadVerification(req);
     if (!verification) return notFound(res, 'No existe esa verificación');
 
+    //  Al día antes de mirar si falta algo: una rotación que acaba de nacer en Mesas también hay que marcarla
+    await refreshEntries(verification);
     const problem = closeProblem(verification, pass);
     if (problem) return conflict(res, problem);
     if (await lockedOut(res, verification, pass, req.session.userId)) return undefined;

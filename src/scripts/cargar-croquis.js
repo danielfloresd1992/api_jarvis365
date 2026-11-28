@@ -11,6 +11,7 @@ import FRANCISCA_MIAMI_LAKES from './croquis/francisca-miami-lakes.js';
 import FRANCISCA_DAVIE from './croquis/francisca-davie.js';
 import FRANCISCA_ORLANDO from './croquis/francisca-orlando.js';
 import REPORTES_GRILL_MIAMI from './croquis/reportes-grill-miami.js';
+import REPORTE_GRILL_ORLANDO from './croquis/reporte-grill-orlando.js';
 
 // ══════════════════════════════════════════════════════════════════════
 // CARGAR LOS CROQUIS DE MESAS QUE SE PASARON A MANO
@@ -32,7 +33,7 @@ import REPORTES_GRILL_MIAMI from './croquis/reportes-grill-miami.js';
 // exista, porque lo que se haya corregido en Client365 vale más que esta copia.
 
 // CROQUIS = «los croquis a cargar», cada uno con el _id de su local
-const CROQUIS = [FRANCISCA_DORAL, FRANCISCA_MIAMI, FRANCISCA_MIAMI_LAKES, FRANCISCA_DAVIE, FRANCISCA_ORLANDO, REPORTES_GRILL_MIAMI];
+const CROQUIS = [FRANCISCA_DORAL, FRANCISCA_MIAMI, FRANCISCA_MIAMI_LAKES, FRANCISCA_DAVIE, FRANCISCA_ORLANDO, REPORTES_GRILL_MIAMI, REPORTE_GRILL_ORLANDO];
 
 const FORCE = process.argv.includes('--forzar');
 // ONLY = «los nombres de local pedidos»: sin ninguno, todos

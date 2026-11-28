@@ -59,6 +59,11 @@ const routerRotation = express.Router();
 //
 //   Las dos anotan en `changes` el toque añadido o quitado y responden con la rotación entera.
 //
+//   POST   /rotation/id=<_id de la rotación>/process
+//          Añade un ticket a una rotación guardada. Cualquiera con sesión. Body: { ticketNumber,
+//          dishType?, orderTaking?, markedReadyOnTablet?, readyInTheKitchen?, dishDelivery? }. Sin número, o en un
+//          pedido para llevar, 400. Lo anota en `changes` y responde 201 con la rotación entera.
+//
 //   DELETE /rotation/id=<_id de la rotación>
 //          Borra una rotación guardada. Solo quien la guardó (403 si es otro), y no si Client365 ya la
 //          verificó o si sigue abierta en Mesas (409). Una que ya no existe responde 200 con removed: false.
@@ -67,6 +72,10 @@ const routerRotation = express.Router();
 // a los que tienen abierto ese local: '<nombre del local>-post' o '-put' (rotation.socket.js); el
 // borrado, con '<nombre del local>-delete' y solo el _id.
 // Los de Mesas (PUT y DELETE /rotation/client=) avisan con 'rotation-sync:<_id del local>'.
+//
+// UNA GUARDADA YA VERIFICADA NO SE CORRIGE: en cuanto la verificación de turno la marca (en la 1 o en la 2), PUT
+// /rotation/id=, añadir o quitar un toque y añadir un ticket responden 423 (VERIFIED_LOCK_MESSAGE). Lo que añade la
+// propia verificación —un toque recuperado del video— entra por /shift-verification.
 //
 // `validateSession` y no un guard de administrador: quien guarda y corrige es el operador.
 // Las lecturas (GET) pasan además por loadAccess: un usuario con acceso restringido (user.access) solo lee las
@@ -87,6 +96,8 @@ routerRotation.put(`${nameApi}/rotation/client=:clientId`, extendSession, valida
 routerRotation.delete(`${nameApi}/rotation/client=:clientId`, extendSession, validateSession, asyncHandler(controller.removeOpenRotation));
 
 routerRotation.post(`${nameApi}/rotation/id=:id/touch`, extendSession, validateSession, asyncHandler(controller.addTouch));
+
+routerRotation.post(`${nameApi}/rotation/id=:id/process`, extendSession, validateSession, asyncHandler(controller.addProcess));
 
 routerRotation.delete(`${nameApi}/rotation/touch/id=:id`, extendSession, validateSession, asyncHandler(controller.removeTouch));
 

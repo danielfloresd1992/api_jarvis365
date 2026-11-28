@@ -80,6 +80,13 @@ const processValidate = yup.object({
     edited:              yup.array().of(yup.string()).default([]),
 });
 
+// addedProcessValidate = «un ticket añadido a mano a una rotación guardada» (POST /rotation/id=:id/process, desde
+// Registros): su número, que no puede faltar, su tipo de plato y sus horas. Ni demoras, ni pedido de la tablet, ni lo
+// corregido: un ticket añadido a mano no los tiene.
+export const addedProcessValidate = processValidate
+    .pick(['ticketNumber', 'dishType', 'orderTaking', 'markedReadyOnTablet', 'readyInTheKitchen', 'dishDelivery'])
+    .shape({ ticketNumber: yup.string().trim().required('Falta el número del ticket') });
+
 export const touchValidate = yup.object({
     ref:       objectId('El gerente del toque debe ser un ObjectId válido').nullable().default(null),
     name:      yup.string().default(''),

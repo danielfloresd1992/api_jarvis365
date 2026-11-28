@@ -291,10 +291,36 @@ test('el día de cada local: sus turnos con rotaciones de mesa y cómo van sus v
 
     assert.equal(local.establishment, LOCAL);
     assert.deepEqual(local.shifts.map(slot => [slot.shift, slot.rotations]), [['day', 2], ['night', 1]], 'el pedido para llevar no cuenta');
-    assert.deepEqual(local.shifts[0].verification.first, { checked: 2, total: 2, closedAt, verifiedBy: VERIFICADORA });
-    assert.deepEqual(local.shifts[0].verification.second, { checked: 0, total: 2, closedAt: null, verifiedBy: null });
+    assert.deepEqual(local.shifts[0].verification.first, { checked: 2, total: 2, closedAt, verifiedBy: VERIFICADORA, checkers: [{ user: VERIFICADORA, checked: 2 }] });
+    assert.deepEqual(local.shifts[0].verification.second, { checked: 0, total: 2, closedAt: null, verifiedBy: null, checkers: [] });
     assert.equal(local.shifts[1].verification, null, 'la noche nadie la abrió');
     assert.deepEqual(other.shifts.map(slot => slot.shift), ['day']);
+
+    //  Con las personas, cada verificador lleva su nombre y su foto
+    const [withPeople] = summarizeDay(rotations, verifications, [{ _id: VERIFICADORA, name: 'Ana', surName: 'Pérez', img: 'ana.jpg' }]);
+    assert.deepEqual(withPeople.shifts[0].verification.first.checkers, [{ user: { _id: VERIFICADORA, name: 'Ana', surName: 'Pérez', img: 'ana.jpg' }, checked: 2 }]);
+});
+
+test('checkersOfPass: cuánto marcó cada verificador, contando como el avance (rotaciones y toques)', async () => {
+    const { checkersOfPass } = await import('../src/apiServises/shiftVerification/shiftVerification.lib.js');
+    const by = (status, user) => ({ status, note: '', checkedBy: user, checkedAt: new Date('2026-11-28T17:00:00Z') });
+
+    const entries = [
+        //  Luis marcó la rotación y sus dos toques
+        entry('r1', { first: by('confirmed', LUIS), touches: [touchEntry('t1', { first: by('confirmed', LUIS) }), touchEntry('t2', { first: by('notFound', LUIS) })] }),
+        //  Ana la dijo «no está»: sus tres toques cuentan para ella, aunque no los marcara uno a uno
+        entry('r2', { first: by('notFound', ANA), touches: [touchEntry('t3'), touchEntry('t4'), touchEntry('t5')] }),
+        //  Ana la marcó, y un toque lo marcó Luis (con el _id poblado); el otro, nadie
+        entry('r3', { first: by('confirmed', { _id: ANA, name: 'Ana' }), touches: [touchEntry('t6', { first: by('confirmed', { _id: LUIS }) }), touchEntry('t7')] }),
+        //  Sin marcar
+        entry('r4'),
+    ];
+
+    assert.deepEqual(checkersOfPass(entries, 1), [{ user: ANA, checked: 5 }, { user: LUIS, checked: 4 }]);
+    const { checked } = passProgress(entries, 1);
+    assert.equal(checked, 9, 'entre los dos suman lo revisado');
+    assert.deepEqual(checkersOfPass(entries, 2), [], 'la 2 no la ha mirado nadie');
+    assert.deepEqual(checkersOfPass(undefined, 1), []);
 });
 
 
@@ -329,12 +355,87 @@ test('el modelo rechaza un turno que no existe y una marca sin lo que dice', () 
 });
 
 test('viaja poblado: el local, las tres personas, cada rotación con quién la creó y quién hizo cada cosa', () => {
-    assert.deepEqual(PEOPLE.map(item => item.path), ['establishment', 'operator', 'firstVerifier', 'secondVerifier', 'rotations.rotation', 'history.user', 'comments.user']);
-    assert.match(PEOPLE[6].select, /img/);   // quien comenta, con su foto
-    assert.match(PEOPLE[4].select, /hourOccupies/);
-    assert.match(PEOPLE[4].select, /touch/);
-    assert.match(PEOPLE[4].select, /firstAttentionDelay/);
-    assert.match(PEOPLE[4].select, /cleaningDelay/);
+    assert.deepEqual(PEOPLE.map(item => item.path), [
+        'establishment', 'operator', 'firstVerifier', 'secondVerifier', 'rotations.rotation',
+        'rotations.first.checkedBy', 'rotations.second.checkedBy', 'rotations.touches.first.checkedBy', 'rotations.touches.second.checkedBy',
+        'history.user', 'comments.user',
+    ]);
+    const byPath = new Map(PEOPLE.map(item => [item.path, item]));
+    assert.match(byPath.get('comments.user').select, /img/);   // quien comenta, con su foto
+    for (const path of ['rotations.first.checkedBy', 'rotations.touches.second.checkedBy']) assert.match(byPath.get(path).select, /img/);   // quien marca, también
+    const rotation = byPath.get('rotations.rotation').select;
+    for (const field of ['hourOccupies', 'touch', 'firstAttentionDelay', 'cleaningDelay', 'status']) assert.match(rotation, new RegExp(field));
+});
+
+
+// ── LAS MARCAS PARA MESAS: quién verificó cada rotación y cada toque, con el id de Mesas ──
+
+test('marksOf: solo lo marcado, con el clientId de Mesas, la verificación que lo dijo y quién (con su foto)', async () => {
+    const { marksOf, checkersOf, verificationMarksEvent } = await import('../src/apiServises/shiftVerification/shiftVerification.lib.js');
+    const LOCAL = '6650a1b2c3d4e5f6a7b8c900';
+    const ANA = '6650a1b2c3d4e5f6a7b8c9a1';
+    const LUIS = '6650a1b2c3d4e5f6a7b8c9a2';
+    const at = new Date('2026-11-28T17:47:00.000Z');
+    const check = (status, user) => ({ status, note: '', checkedBy: user, checkedAt: at });
+
+    const verification = {
+        _id: '6650a1b2c3d4e5f6a7b8c9f0',
+        establishment: { _id: LOCAL, name: 'Francisca Doral' },
+        operationalDate: new Date('2026-11-28T00:00:00.000Z'),
+        shift: 'day',
+        rotations: [
+            { rotation: 'r1', origin: 'operator', first: check('confirmed', ANA), second: check('notFound', { _id: LUIS, name: 'Luis' }), touches: [
+                { touch: 't1', origin: 'operator', first: check('confirmed', ANA), second: null },
+                { touch: 't2', origin: 'operator', first: null, second: null },
+            ] },
+            //  Sin marca en la rotación pero con un toque marcado: sale
+            { rotation: { _id: 'r2' }, origin: 'operator', first: null, second: null, touches: [{ touch: 't3', first: check('notFound', ANA), second: null }] },
+            //  Nada marcado: no sale
+            { rotation: 'r3', origin: 'operator', first: null, second: null, touches: [] },
+        ],
+    };
+    const rotations = [
+        { _id: 'r1', clientId: 'mesa-10', touch: [{ _id: 't1', clientId: 'toque-1' }, { _id: 't2', clientId: 'toque-2' }] },
+        { _id: 'r2', clientId: 'mesa-23', touch: [{ _id: 't3', clientId: 'toque-3' }] },
+        { _id: 'r3', clientId: 'mesa-27', touch: [] },
+    ];
+    const people = [{ _id: ANA, name: 'Ana', surName: 'Pérez', img: 'https://api/user/multimedia/ana.jpg' }, { _id: LUIS, name: 'Luis', surName: 'Rojas' }];
+
+    assert.deepEqual(checkersOf(verification.rotations).sort(), [ANA, LUIS].sort());
+
+    const marks = marksOf(verification, rotations, people);
+    assert.equal(marks.establishment, LOCAL);
+    assert.equal(marks.day, '2026-11-28');
+    assert.equal(marks.shift, 'day');
+    assert.deepEqual(marks.rotations.map(item => item.clientId), ['mesa-10', 'mesa-23']);
+
+    const [diez, veintitres] = marks.rotations;
+    assert.deepEqual(diez.first, { status: 'confirmed', pass: 1, at, by: { _id: ANA, name: 'Ana', surName: 'Pérez', img: 'https://api/user/multimedia/ana.jpg' } });
+    assert.equal(diez.second.status, 'notFound');
+    assert.equal(diez.second.pass, 2);
+    assert.equal(diez.second.by.surName, 'Rojas');
+    assert.equal(diez.second.by.img, '');
+    assert.deepEqual(diez.touches.map(touch => [touch.touch, touch.clientId, touch.origin, touch.first?.status ?? null]), [['t1', 'toque-1', 'operator', 'confirmed']]);
+    assert.equal(diez.origin, 'operator', 'quién la anotó: el operador o la verificación');
+    assert.equal(veintitres.first, null);
+    assert.deepEqual(veintitres.touches.map(touch => [touch.clientId, touch.first.status]), [['toque-3', 'notFound']]);
+
+    //  Quien marcó y ya no está en la base: la marca sale, sin persona
+    assert.equal(marksOf(verification, rotations, []).rotations[0].first.by, null);
+
+    assert.equal(verificationMarksEvent(LOCAL), `verification-marks:${LOCAL}`);
+});
+
+test('las rotaciones abiertas entran en la verificación, y sus marcas no se pierden al volver a subirlas', () => {
+    //  Una abierta es una rotación más para syncEntries: lo que importa es que su toque conserve el _id (keepIds)
+    const abierta = { _id: 'r1', status: 'open', hourOccupies: '12:00:00', tableNumber: '10', touch: [{ _id: 't1' }] };
+    const marcada = [{ rotation: 'r1', origin: 'operator', first: { status: 'confirmed' }, second: null, touches: [{ touch: 't1', origin: 'operator', first: { status: 'confirmed' }, second: null }] }];
+    const { entries } = syncEntries(marcada, [abierta]);
+    assert.equal(entries[0].touches[0].first.status, 'confirmed');
+
+    //  Y un toque nuevo que llega de Mesas entra sin marcar
+    const { entries: conNuevo } = syncEntries(marcada, [{ ...abierta, touch: [{ _id: 't1' }, { _id: 't2' }] }]);
+    assert.deepEqual(conNuevo[0].touches.map(touch => [touch.touch, touch.first?.status ?? null]), [['t1', 'confirmed'], ['t2', null]]);
 });
 
 

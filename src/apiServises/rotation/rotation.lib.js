@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import * as yup from 'yup';
-import { editableValidate, touchValidate, dayToDate } from './rotation.schema.js';
+import { editableValidate, touchValidate, addedProcessValidate, dayToDate } from './rotation.schema.js';
 
 
 
@@ -168,6 +169,30 @@ export function syncOutcome(existing, incoming) {
 }
 
 
+// keepIds = «la lista que sube Mesas (procesos o toques), con el _id que ya tenía cada uno en la API», por su
+// clientId. Sin esto, cada subida reemplazaba la lista y Mongo les daba un _id nuevo: la verificación de turno, que
+// marca cada toque por su _id, perdía sus marcas con cada cambio en Mesas. Lo que no tiene clientId, o es nuevo,
+// sale sin _id y Mongo le da uno.
+export function keepIds(current, incoming) {
+    const idOf = new Map((current ?? []).filter(item => item?.clientId && item?._id).map(item => [String(item.clientId), item._id]));
+    return incoming.map(item => (item?.clientId && idOf.has(String(item.clientId)) ? { ...item, _id: idOf.get(String(item.clientId)) } : item));
+}
+
+
+// stampServerChange = «una rotación ABIERTA cambió en el servidor y no en Mesas»: una corrección, un toque añadido o
+// quitado, o uno recuperado por la verificación. Queda como su último cambio (updatedBy, clientUpdatedAt), después del
+// último que se sabe de ella: así Mesas la adopta al llegarle por el socket (remoteAction) y una subida suya que sea
+// más vieja no la pisa (syncOutcome 'stale'). Devuelve true si la rotación está abierta (hay que avisar a Mesas con
+// emitRotationSync); a una guardada no le hace nada.
+export function stampServerChange(rotation, userId, now = new Date()) {
+    if (rotation?.status !== 'open') return false;
+    const stored = rotation.clientUpdatedAt ? new Date(rotation.clientUpdatedAt).getTime() : -Infinity;
+    rotation.clientUpdatedAt = new Date(Math.max(now.getTime(), stored + 1));
+    rotation.updatedBy = userId;
+    return true;
+}
+
+
 // applySync = «poner en una rotación (un documento de Mongoose) lo que sube Mesas»
 // Reemplaza todo lo que se anota —horas, procesos, toques, demoras y avisos…— con lo que llega (ya validado con
 // syncValidate) y apunta lo que pone el servidor: su día operativo, quién hizo el cambio (updatedBy) y cuándo cambió
@@ -181,6 +206,11 @@ export function applySync(rotation, incoming, { userId, now = new Date(), operat
     // data = «lo que se anota», sin lo que identifica la rotación ni lo que decide el servidor. Sus días (day, today)
     // tampoco: ya están en operationalDate y en la marca de abandonada (operationalDaysOf).
     const { establishment, clientId, status, clientUpdatedAt, day, today, ...data } = incoming;
+
+    //  Sus procesos y sus toques conservan el _id que ya tenían (keepIds): la verificación de turno marca cada toque
+    //  por su _id, y las rotaciones abiertas también se verifican
+    if (Array.isArray(data.process)) data.process = keepIds(rotation.process, data.process);
+    if (Array.isArray(data.touch)) data.touch = keepIds(rotation.touch, data.touch);
 
     rotation.set({ ...data, operationalDate, status, updatedBy: userId, clientUpdatedAt: clientUpdatedAt ?? now });
     if (status === 'closed') rotation.set({ closedAt: now, abandoned });
@@ -253,7 +283,9 @@ const touchSummary = (touch) => `${touch.name || 'Gerente'} · ${touch.hourTouch
 
 // addTouchTo = «apuntar un toque nuevo en una rotación guardada» (un documento de Mongoose)
 // Se valida como los toques de una rotación al guardarla (touchValidate), y además tiene que traer su hora.
-// Sin `createdAt` se toma ahora, el momento real del clic. Devuelve el toque añadido, ya con su _id.
+// Sin `createdAt` se toma ahora, el momento real del clic. Sin `clientId` se le da uno: si la rotación sigue abierta,
+// Mesas lo recibe con ese id y lo vuelve a subir con él, y el toque conserva su _id (keepIds). Devuelve el toque
+// añadido, ya con su _id.
 // Lanza un ValidationError —que asyncHandler responde como 400— si el toque no vale o si la rotación es un
 // pedido para llevar, que no lleva toques.
 export async function addTouchTo(rotation, body, userId) {
@@ -263,7 +295,7 @@ export async function addTouchTo(rotation, body, userId) {
     const data = await touchValidate.validate(body ?? {}, OPTIONS);
     if (!data.hourTouch) throw new yup.ValidationError('Falta la hora del toque');
 
-    rotation.touch.push({ ...data, createdAt: data.createdAt ?? new Date() });
+    rotation.touch.push({ ...data, clientId: data.clientId || randomUUID(), createdAt: data.createdAt ?? new Date() });
     const touch = rotation.touch[rotation.touch.length - 1];
 
     rotation.changes.push({ user: userId, target: touch._id, property: 'touch', oldValue: null, newValue: touchSummary(touch) });
@@ -285,6 +317,33 @@ export function removeTouchFrom(rotation, touchId, userId) {
 
 
 
+// ── AÑADIR UN TICKET A UNA ROTACIÓN GUARDADA (POST /rotation/id=/process) ─
+// Desde la pestaña «Registros» de Jarvis-express365, cualquiera con sesión (pedido del usuario, 2026-11-28; primero fue
+// solo quien guardó la rotación, y luego pidió «que se pueda agregar desde allí»). Como un toque añadido, deja su línea
+// en `changes` con la propiedad 'process', quién lo añadió y el ticket dicho en una línea. No guarda: eso lo hace quien
+// llama.
+
+// processSummary = «un proceso dicho en una línea», para `changes`: 'Ticket 14 · plato fuerte'
+const processSummary = (process) => `Ticket ${process.ticketNumber || '-'}${process.dishType ? ` · ${process.dishType}` : ''}`;
+
+// addProcessTo = «añadir un ticket a una rotación guardada» (un documento de Mongoose)
+// Se valida con addedProcessValidate: el número no puede faltar. Nace con su clientId (para Mesas, si la rotación
+// siguiera abierta) y su _id. Devuelve el proceso añadido. Lanza un ValidationError —que asyncHandler responde como
+// 400— si no vale o si la rotación es un pedido para llevar, que es un solo ticket.
+export async function addProcessTo(rotation, body, userId) {
+
+    if (isTakeOutTable(rotation.tableNumber)) throw new yup.ValidationError('Un pedido para llevar es un solo ticket: no se le añaden más');
+
+    const data = await addedProcessValidate.validate(body ?? {}, OPTIONS);
+    rotation.process.push({ ...data, clientId: randomUUID() });
+    const process = rotation.process[rotation.process.length - 1];
+
+    rotation.changes.push({ user: userId, target: process._id, property: 'process', oldValue: null, newValue: processSummary(process) });
+    return process;
+}
+
+
+
 // ── BORRAR UNA ROTACIÓN GUARDADA (DELETE /rotation/id=) ───────────────
 // Desde la pestaña «Registros» de Jarvis-express365. Solo la borra QUIEN LA GUARDÓ (pedido del usuario,
 // 2026-11-28: «solo con la cuenta de la misma persona que la creó»), y no si Client365 ya la verificó: lo
@@ -293,14 +352,37 @@ export function removeTouchFrom(rotation, touchId, userId) {
 // REMOVED_METHOD = «el aviso en vivo de una rotación borrada»: '<nombre del local>-delete', con su _id
 export const REMOVED_METHOD = 'delete';
 
+// ── UNA ROTACIÓN YA VERIFICADA NO SE CORRIGE ──────────────────────────
+// Pedido del usuario (2026-11-28): «las rotaciones que se verifiquen confirmadas o negadas por el verificador se deben
+// bloquear para que no las pueda editar nadie». En cuanto una verificación de turno la marca —está o no está en el
+// video, en la 1 o en la 2—, la rotación guardada queda cerrada: ni su mesa, ni sus horas, ni sus tickets, ni sus
+// toques. Lo que cambia la propia verificación (recuperar un toque del video) sigue entrando por su camino.
+
+// VERIFIED_LOCK_MESSAGE = «por qué no se puede corregir»: lo que lee el operador
+export const VERIFIED_LOCK_MESSAGE = 'Esta rotación ya se verificó en Client365: ya no se puede corregir';
+
+// verifiedEntryOf = «lo que dijo la verificación de esta rotación», si dijo algo: su entrada, con la marca de la 1 o de
+// la 2. null si no está en la verificación o no la ha marcado nadie. Recibe la verificación de turno (plana o null).
+export function verifiedEntryOf(verification, rotationId) {
+    const entry = verification?.rotations?.find(item => String(item.rotation?._id ?? item.rotation) === String(rotationId)) ?? null;
+    return entry && (entry.first || entry.second) ? entry : null;
+}
+
+
+// isAuthor = «quien pide es quien guardó la rotación» (createdBy, poblado o no). Solo él la puede borrar (pedido del
+// usuario, 2026-11-28).
+export function isAuthor(rotation, userId) {
+    const author = rotation?.createdBy?._id ?? rotation?.createdBy;
+    return Boolean(author && userId) && String(author) === String(userId);
+}
+
 // removalProblem = «por qué no se puede borrar esta rotación», o null si se puede
 // Recibe la rotación (createdBy poblado o no), el _id de quien la quiere borrar y la verificación de turno que
 // la tiene (ShiftVerification, en objeto plano), o null si no está en ninguna. Devuelve { status, message }:
 // 403 si no la guardó quien pide; 409 si sigue abierta en Mesas o si la verificación ya dijo algo de ella.
 export function removalProblem(rotation, userId, verification = null) {
 
-    const author = rotation.createdBy?._id ?? rotation.createdBy;
-    if (!author || !userId || String(author) !== String(userId)) {
+    if (!isAuthor(rotation, userId)) {
         return { status: 403, message: 'Solo quien guardó la rotación puede borrarla' };
     }
 

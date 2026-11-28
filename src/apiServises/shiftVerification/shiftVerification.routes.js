@@ -18,12 +18,19 @@ const routerShiftVerification = express.Router();
 //
 //   GET  /shift-verification?day=AAAA-MM-DD[&establishment=<id>]
 //        Cómo va cada local ese día: { day, establishments: [{ establishment, shifts: [{ shift, rotations,
-//        verification }] }] }. `rotations` son las de mesa guardadas en ese turno; `verification`, null si nadie
-//        la abrió, o { _id, operator, first, second, totals } con { checked, total, closedAt, verifiedBy } en
-//        cada verificación.
+//        verification }] }] }. `rotations` son las de mesa de ese turno, guardadas o todavía abiertas en Mesas
+//        (las abiertas también se verifican); `verification`, null si nadie la abrió, o { _id, operator, first,
+//        second, totals } con { checked, total, closedAt, verifiedBy } en cada verificación.
 //
 //   GET  /shift-verification/id=<_id>
-//        La verificación entera, sin cambiarla: para quien mira mientras otra persona la trabaja.
+//        La verificación entera, sin guardarla y al día con las rotaciones de ahora: para quien mira mientras otra
+//        persona la trabaja, y para el panel cuando Mesas cambia una rotación.
+//
+//   GET  /shift-verification/marks?establishment=<id>&day=AAAA-MM-DD
+//        Para Mesas de Jarvis-express365: quién verificó cada rotación y cada toque de ese local ese día, con su
+//        foto y con el clientId de Mesas. { establishment, day, verifications: [{ verification, shift, rotations:
+//        [{ rotation, clientId, first, second, touches: [...] }] }] }. Lo que cambia llega por el socket
+//        'verification-marks:<_id del local>', una verificación entera cada vez.
 //
 //   POST /shift-verification            body: { establishment, day, shift }
 //        Abre la verificación: la crea (201) o la pone al día con lo guardado después (200). Responde la
@@ -61,6 +68,8 @@ const routerShiftVerification = express.Router();
 routerShiftVerification.get(`${nameApi}/shift-verification`, extendSession, validateSession, asyncHandler(controller.getSummary));
 
 routerShiftVerification.get(`${nameApi}/shift-verification/id=:id`, extendSession, validateSession, asyncHandler(controller.getVerification));
+
+routerShiftVerification.get(`${nameApi}/shift-verification/marks`, extendSession, validateSession, asyncHandler(controller.getMarks));
 
 routerShiftVerification.post(`${nameApi}/shift-verification`, extendSession, validateSession, asyncHandler(controller.openVerification));
 

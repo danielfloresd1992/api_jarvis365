@@ -60,6 +60,13 @@ export const summaryQueryValidate = yup.object({
 });
 
 
+// ── GET /shift-verification/marks?establishment=<id>&day=AAAA-MM-DD: las marcas de un local, para Mesas ──
+export const marksQueryValidate = yup.object({
+    day: day(),
+    establishment: objectId('El establecimiento debe ser un ObjectId válido').required('Falta el establecimiento'),
+});
+
+
 // ── POST /shift-verification: abrir la de un local, un día y un turno ──
 
 export const openValidate = yup.object({

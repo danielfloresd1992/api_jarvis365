@@ -283,18 +283,50 @@ export const withSummary = (verification) => ({
 
 // ── EL RESUMEN DEL DÍA, para la lista de /verifications de Client365 ──
 
-// passState = «cómo va una verificación», sin la lista: { checked, total, closedAt, verifiedBy }
-const passState = (verification, pass) => ({
+// checkersOfPass = «quién marcó cuánto en una verificación» (pedido del usuario, 2026-11-28: en la lista, el nombre de
+// cada verificador y el % que verificó cada uno): [{ user: su _id, checked }], de quien más a quien menos. Cuenta lo
+// mismo que passProgress —rotaciones y toques—, así que entre todos suman su `checked`: los toques de una rotación que
+// esa verificación dice que no está en el video cuentan para quien la marcó así.
+export function checkersOfPass(entries, pass) {
+    const key = passKey(pass);
+    const counts = new Map();
+    const add = (check) => {
+        const id = String(check.checkedBy?._id ?? check.checkedBy ?? '');
+        counts.set(id, (counts.get(id) ?? 0) + 1);
+    };
+
+    for (const entry of entries ?? []) {
+        const check = entry[key];
+        if (check) add(check);
+
+        const gone = check?.status === 'notFound';
+        for (const touchEntry of entry.touches ?? []) {
+            if (gone) add(check);
+            else if (touchEntry[key]) add(touchEntry[key]);
+        }
+    }
+
+    return [...counts.entries()]
+        .map(([user, checked]) => ({ user, checked }))
+        .sort((one, other) => other.checked - one.checked);
+}
+
+// passState = «cómo va una verificación», sin la lista: { checked, total, closedAt, verifiedBy, checkers }. `checkers`
+// (checkersOfPass) lleva a cada persona con su nombre y su foto si viene en `people` (Map _id → persona); si no, su _id.
+const passState = (verification, pass, people = new Map()) => ({
     ...passProgress(verification.rotations, pass),
     closedAt: verification[`${passKey(pass)}ClosedAt`] ?? null,
     verifiedBy: verification[`${passKey(pass)}Verifier`] ?? null,
+    checkers: checkersOfPass(verification.rotations, pass).map(item => ({ ...item, user: people.get(item.user) ?? item.user })),
 });
 
 // summarizeDay = «cómo va la verificación de cada local un día»: por local, sus turnos con rotaciones (o con
 // verificación abierta), cuántas rotaciones de mesa tiene cada uno y cómo van sus dos verificaciones (null si nadie
-// la abrió). Recibe las rotaciones guardadas del día (con establishment, shift, hourOccupies, date, takeOut,
-// tableNumber) y las verificaciones del día (planas).
-export function summarizeDay(rotations, verifications) {
+// la abrió). Recibe las rotaciones del día (con establishment, shift, hourOccupies, date, takeOut, tableNumber), las
+// verificaciones del día (planas) y, opcional, quiénes marcaron ([{ _id, name, surName, img }]: checkersOf), para
+// decir el nombre y la foto de cada verificador.
+export function summarizeDay(rotations, verifications, people = []) {
+    const peopleById = new Map(people.map(person => [String(person._id), { _id: String(person._id), name: person.name ?? '', surName: person.surName ?? '', img: person.img ?? '' }]));
     const locals = new Map();
     const slotOf = (establishment, shift) => {
         const key = String(establishment?._id ?? establishment);
@@ -313,8 +345,8 @@ export function summarizeDay(rotations, verifications) {
         slotOf(verification.establishment, verification.shift).verification = {
             _id: verification._id,
             operator: verification.operator ?? null,
-            first: passState(verification, 1),
-            second: passState(verification, 2),
+            first: passState(verification, 1, peopleById),
+            second: passState(verification, 2, peopleById),
             totals: totalsOf(verification.rotations),
         };
     }
@@ -398,8 +430,12 @@ export function delaysOf(entries, rotations, limits) {
 
 
 
+// CHECKER = «quién puso una marca», con su nombre y su foto
+const CHECKER = 'name surName img';
+
 // PEOPLE = «lo que viaja poblado con una verificación»: el local, el operador, los dos verificadores, cada rotación
-// con lo que se mira de ella (sus horas, su mesa, sus toques, sus demoras reportadas) y quién la creó, quién hizo
+// con lo que se mira de ella (sus horas, su mesa, sus toques, sus demoras reportadas, si sigue en vivo en Mesas) y
+// quién la creó, quién puso cada marca de cada rotación y de cada toque (con su foto: pedido del usuario), quién hizo
 // cada cosa del historial y quién escribió cada comentario (con su foto)
 export const PEOPLE = [
     { path: 'establishment', select: 'name' },
@@ -408,12 +444,90 @@ export const PEOPLE = [
     { path: 'secondVerifier', select: 'name surName img' },
     {
         path: 'rotations.rotation',
-        select: 'tableNumber hourOccupies hourFirstAttention breakUp tableCleaning shift takeOut recovered date touch createdBy firstAttentionDelay cleaningDelay',
+        select: 'tableNumber hourOccupies hourFirstAttention breakUp tableCleaning shift takeOut recovered status date touch createdBy firstAttentionDelay cleaningDelay',
         populate: { path: 'createdBy', select: 'name surName' },
     },
+    { path: 'rotations.first.checkedBy', select: CHECKER },
+    { path: 'rotations.second.checkedBy', select: CHECKER },
+    { path: 'rotations.touches.first.checkedBy', select: CHECKER },
+    { path: 'rotations.touches.second.checkedBy', select: CHECKER },
     { path: 'history.user', select: 'name surName' },
     { path: 'comments.user', select: 'name surName img' },
 ];
+
+
+
+// ── LAS MARCAS PARA MESAS (Jarvis-express365) ─────────────────────────
+// Pedido del usuario (2026-11-28): Mesas enseña, en vivo, la foto de quien verificó cada rotación y cada toque. Mesas
+// no conoce los _id de la API sino los suyos (clientId), así que cada marca viaja con los dos. Llegan por
+// GET /shift-verification/marks y por el socket ('verification-marks:<_id del local>'), una verificación entera
+// cada vez: lo que no viene no está marcado.
+
+// verificationMarksEvent = «el aviso en vivo de las marcas de un local»: 'verification-marks:<_id del local>'
+export const verificationMarksEvent = (establishmentId) => `verification-marks:${establishmentId}`;
+
+// idOf = «el _id de algo poblado o no», como texto
+const idOf = (value) => String(value?._id ?? value ?? '');
+
+// checkersOf = «quiénes pusieron alguna marca», sus _id sin repetir: para leer sus nombres y sus fotos
+export function checkersOf(entries) {
+    const ids = new Set();
+    for (const entry of entries ?? []) {
+        for (const item of [entry, ...(entry.touches ?? [])]) {
+            for (const key of ['first', 'second']) if (item?.[key]?.checkedBy) ids.add(idOf(item[key].checkedBy));
+        }
+    }
+    return [...ids];
+}
+
+// markOf = «una marca, como la lee Mesas»: { status, pass, at, by: { _id, name, surName, img } | null }; null sin marca
+const markOf = (check, pass, people) => (check?.status
+    ? { status: check.status, pass, at: check.checkedAt ?? null, by: people.get(idOf(check.checkedBy)) ?? null }
+    : null);
+
+// hasMark = «la rotación o alguno de sus toques tiene una marca»
+const hasMark = (item) => Boolean(item.first || item.second || item.touches?.some(touch => touch.first || touch.second));
+
+// marksOf = «las marcas de una verificación, para Mesas y Registros»
+// Recibe la verificación (en objeto plano o documento; checkedBy poblado o no), sus rotaciones con su clientId y el de
+// sus toques ([{ _id, clientId, touch: [{ _id, clientId }] }]) y quiénes marcaron ([{ _id, name, surName, img }]).
+// Devuelve { verification, establishment, day, shift, rotations: [{ rotation, clientId, origin, first, second,
+// touches: [{ touch, clientId, origin, first, second }] }] }, solo con las rotaciones que tienen alguna marca.
+// `origin` dice si la anotó el operador ('operator') o la recuperó la verificación del video ('verification'): así
+// Registros sabe qué toques añadió la verificación.
+export function marksOf(verification, rotations, people) {
+    const rotationOf = new Map((rotations ?? []).map(rotation => [idOf(rotation), rotation]));
+    const personOf = new Map((people ?? []).map(person => [idOf(person), { _id: idOf(person), name: person.name ?? '', surName: person.surName ?? '', img: person.img ?? '' }]));
+
+    const marked = (verification.rotations ?? []).map((entry) => {
+        const rotation = rotationOf.get(idOf(entry.rotation));
+        const clientOfTouch = new Map((rotation?.touch ?? []).map(touch => [idOf(touch), touch.clientId ?? '']));
+        return {
+            rotation: idOf(entry.rotation),
+            clientId: rotation?.clientId ?? '',
+            origin: entry.origin ?? 'operator',
+            first: markOf(entry.first, 1, personOf),
+            second: markOf(entry.second, 2, personOf),
+            touches: (entry.touches ?? [])
+                .map(touchEntry => ({
+                    touch: idOf(touchEntry.touch),
+                    clientId: clientOfTouch.get(idOf(touchEntry.touch)) ?? '',
+                    origin: touchEntry.origin ?? 'operator',
+                    first: markOf(touchEntry.first, 1, personOf),
+                    second: markOf(touchEntry.second, 2, personOf),
+                }))
+                .filter(touch => touch.first || touch.second),
+        };
+    });
+
+    return {
+        verification: idOf(verification),
+        establishment: idOf(verification.establishment),
+        day: verification.operationalDate ? dayKeyOf(verification.operationalDate) : null,
+        shift: verification.shift ?? null,
+        rotations: marked.filter(hasMark),
+    };
+}
 
 
 

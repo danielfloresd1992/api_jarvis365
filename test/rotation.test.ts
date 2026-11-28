@@ -827,3 +827,120 @@ test('removalProblem: una abierta es de Mesas, y una que la verificación ya toc
     //  Quien no la guardó oye 403 antes que nada: no se le dice si está verificada
     assert.equal(removalProblem(guardada, '6650a1b2c3d4e5f6a7b8c9d1', { rotations: [{ ...entrada, first: { status: 'confirmed' } }] }).status, 403);
 });
+
+
+// ── LAS ROTACIONES ABIERTAS TAMBIÉN SE VERIFICAN: sus toques no cambian de _id, y lo que cambia el servidor le llega a Mesas ──
+
+test('applySync conserva el _id de cada proceso y cada toque que vuelve a subir Mesas (por su clientId)', async () => {
+    const { keepIds } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const dia = operationalDateOf(new Date(ROTACION.date));
+    const rotacion = new RotationModel({ establishment: ID, clientId: ABIERTA.clientId, createdBy: ID });
+
+    applySync(rotacion, await syncValidate.validate(ABIERTA, OPC), { userId: OTRO, operationalDate: dia });
+    const toque = String(rotacion.touch[0]._id);
+    const proceso = String(rotacion.process[0]._id);
+
+    //  La siguiente subida trae el mismo toque (t-1) con otra hora y uno nuevo (t-2): t-1 conserva su _id
+    const segundo = { ref: null, name: 'G2', hourTouch: '10:20:00', clientId: 't-2' };
+    applySync(rotacion, await syncValidate.validate({ ...ABIERTA, touch: [{ ...ABIERTA.touch[0], hourTouch: '10:04:00' }, segundo] }, OPC), { userId: OTRO, operationalDate: dia });
+    await rotacion.validate();
+    assert.equal(String(rotacion.touch[0]._id), toque, 'el toque que vuelve conserva su _id');
+    assert.equal(rotacion.touch[0].hourTouch, '10:04:00');
+    assert.notEqual(String(rotacion.touch[1]._id), toque, 'el nuevo, uno suyo');
+    assert.equal(String(rotacion.process[0]._id), proceso, 'el proceso también');
+
+    //  keepIds, suelta: sin clientId no hay con qué emparejar
+    const actuales = [{ _id: 'a', clientId: 'x' }, { _id: 'b', clientId: '' }];
+    assert.deepEqual(keepIds(actuales, [{ clientId: 'x', name: 'uno' }, { clientId: '', name: 'dos' }, { clientId: 'z' }]), [
+        { clientId: 'x', name: 'uno', _id: 'a' }, { clientId: '', name: 'dos' }, { clientId: 'z' },
+    ]);
+    assert.deepEqual(keepIds(undefined, [{ clientId: 'x' }]), [{ clientId: 'x' }]);
+});
+
+test('un toque añadido en el servidor nace con clientId, para que Mesas lo suba con el mismo id', async () => {
+    const rotacion = await guardada();
+    const toque = await addTouchTo(rotacion, { name: 'G1', hourTouch: '10:50:00', recovered: true }, OTRO);
+    assert.match(toque.clientId, /^[0-9a-f-]{36}$/);
+    const propio = await addTouchTo(rotacion, { name: 'G1', hourTouch: '10:51:00', clientId: 'mesas-1' }, OTRO);
+    assert.equal(propio.clientId, 'mesas-1', 'el que lo trae, lo conserva');
+});
+
+test('stampServerChange: una abierta queda como cambiada ahora (después de lo último que se sabe); una guardada, no', async () => {
+    const { stampServerChange } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const ahora = new Date('2026-11-28T17:00:00.000Z');
+
+    const abierta = { status: 'open', clientUpdatedAt: new Date('2026-11-28T16:00:00.000Z'), updatedBy: ID };
+    assert.equal(stampServerChange(abierta, OTRO, ahora), true);
+    assert.equal(abierta.clientUpdatedAt.toISOString(), ahora.toISOString());
+    assert.equal(abierta.updatedBy, OTRO);
+
+    //  Si Mesas va adelantada (su último cambio es posterior al reloj del servidor), justo después del suyo
+    const adelantada = { status: 'open', clientUpdatedAt: new Date('2026-11-28T17:05:00.000Z') };
+    stampServerChange(adelantada, OTRO, ahora);
+    assert.equal(adelantada.clientUpdatedAt.toISOString(), '2026-11-28T17:05:00.001Z');
+
+    //  Y una que remonta a una subida de Mesas posterior a la corrección es 'stale': la corrección no se pisa
+    assert.equal(syncOutcome(adelantada, { status: 'open', clientUpdatedAt: '2026-11-28T17:04:00.000Z' }), 'stale');
+
+    const cerrada = { status: 'closed', clientUpdatedAt: null };
+    assert.equal(stampServerChange(cerrada, OTRO, ahora), false);
+    assert.equal(cerrada.clientUpdatedAt, null);
+});
+
+
+// ── AÑADIR UN TICKET A UNA ROTACIÓN GUARDADA: solo quien la guardó ──
+
+test('isAuthor: quien la guardó, con createdBy poblado o no; nadie más', async () => {
+    const { isAuthor } = await import('../src/apiServises/rotation/rotation.lib.js');
+    assert.equal(isAuthor({ createdBy: ID }, ID), true);
+    assert.equal(isAuthor({ createdBy: { _id: ID, name: 'Humberto' } }, ID), true);
+    assert.equal(isAuthor({ createdBy: ID }, OTRO), false);
+    assert.equal(isAuthor({ createdBy: null }, ID), false);
+    assert.equal(isAuthor({ createdBy: ID }, undefined), false);
+});
+
+test('añadir un ticket: con su _id, su clientId y su línea en los cambios; el número no puede faltar', async () => {
+    const { addProcessTo } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const rotacion = await guardada();
+    const antes = rotacion.process.length;
+
+    const ticket = await addProcessTo(rotacion, { ticketNumber: ' 15 ', dishType: 'plato fuerte', orderTaking: '12:40:00', key: 'tk-15', preparationDelay: ID }, ID);
+    await rotacion.validate();
+    assert.equal(rotacion.process.length, antes + 1);
+    assert.ok(ticket._id, 'nace con _id, para poder corregirlo');
+    assert.match(ticket.clientId, /^[0-9a-f-]{36}$/);
+    assert.equal(ticket.ticketNumber, '15', 'el número sin espacios');
+    assert.equal(ticket.orderTaking, '12:40:00');
+    assert.equal(ticket.key, '', 'lo de la tablet no se manda a mano');
+    assert.equal(ticket.preparationDelay, null, 'ni las demoras');
+    assert.deepEqual(rotacion.changes.at(-1) && [rotacion.changes.at(-1).property, rotacion.changes.at(-1).oldValue, rotacion.changes.at(-1).newValue, String(rotacion.changes.at(-1).target)],
+        ['process', null, 'Ticket 15 · plato fuerte', String(ticket._id)]);
+
+    await assert.rejects(addProcessTo(rotacion, { ticketNumber: '  ' }, ID), /Falta el número del ticket/);
+    await assert.rejects(addProcessTo(rotacion, { ticketNumber: '16', orderTaking: '25:00:00' }, ID), /HH:MM:SS/);
+
+    const paraLlevar = await guardada();
+    paraLlevar.tableNumber = '#78';
+    await assert.rejects(addProcessTo(paraLlevar, { ticketNumber: '79' }, ID), /pedido para llevar/);
+});
+
+
+// ── UNA ROTACIÓN GUARDADA YA VERIFICADA NO SE CORRIGE ──
+
+test('verifiedEntryOf: bloquea la que la verificación marcó (está o no está, en la 1 o en la 2); no la que solo está en ella', async () => {
+    const { verifiedEntryOf, VERIFIED_LOCK_MESSAGE } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const marca = (status) => ({ status, checkedBy: OTRO, checkedAt: new Date() });
+    const verificacion = {
+        rotations: [
+            { rotation: 'r1', origin: 'operator', first: marca('confirmed'), second: null },
+            { rotation: { _id: 'r2' }, origin: 'operator', first: null, second: marca('notFound') },
+            { rotation: 'r3', origin: 'operator', first: null, second: null },
+        ],
+    };
+    assert.equal(verifiedEntryOf(verificacion, 'r1')?.first.status, 'confirmed');
+    assert.equal(verifiedEntryOf(verificacion, 'r2')?.second.status, 'notFound', 'la poblada también, y la negada también');
+    assert.equal(verifiedEntryOf(verificacion, 'r3'), null, 'sin marcar todavía: se corrige');
+    assert.equal(verifiedEntryOf(verificacion, 'r9'), null, 'no está en la verificación');
+    assert.equal(verifiedEntryOf(null, 'r1'), null, 'no hay verificación');
+    assert.match(VERIFIED_LOCK_MESSAGE, /ya se verificó/);
+});

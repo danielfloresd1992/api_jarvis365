@@ -49,6 +49,12 @@ export async function emitRotation(method, rotation) {
 }
 
 
+// notifyOpen = «avisar a Mesas de que una rotación ABIERTA cambió en el servidor» (una corrección, un toque añadido,
+// quitado o recuperado por la verificación): le llega como cualquier subida de otro equipo ('upsert') y la junta con
+// lo suyo. La rotación tiene que llevar ya su nueva hora de cambio (stampServerChange). NUNCA lanza.
+export const notifyOpen = (rotation) => emitRotationSync('upsert', { establishment: rotation.establishment, clientId: rotation.clientId, rotationId: rotation._id });
+
+
 // emitRotationRemoved = «avisar en vivo de que se borró una rotación guardada» (DELETE /rotation/id=)
 //
 //     '<nombre del local>-delete'   { _id, establishment, operationalDate }   Registros la quita de su lista
