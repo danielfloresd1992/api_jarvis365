@@ -12,7 +12,7 @@ import {
 } from './services/attendanceRecord.service.js';
 import { registerMachineMark } from './services/machineMark.service.js';
 import { checkAttendanceGate } from './services/attendanceGate.service.js';
-import { DAY_ROLE_DEPARTMENTS, findDayRoleHolder, saveDayRole, notifyDayRoleChange } from './services/dayRole.service.js';
+import { DAY_ROLE_DEPARTMENTS, DAY_ROLE_LIMIT, findFullDayRole, saveDayRole, notifyDayRoleChange } from './services/dayRole.service.js';
 import { loadOvertimeContext, saveOvertimeDecision } from './services/overtime.service.js';
 import { addAttendanceComment, notifyAttendanceComment } from './services/comment.service.js';
 import { buildTodayRoster, getUserDayRole } from './services/dayRoster.service.js';
@@ -184,7 +184,7 @@ controller.getAttendanceByDni = async (req, res) => {
 
 // Crea el endpoint que asigna o quita un rol del día (guardia o auxiliar).
 // Body: { userId | dni, date, [field]: boolean }. Quien asigna sale de la sesión.
-function dayRoleHandler({ field, subject, label, taken }) {
+function dayRoleHandler({ field, subject, plural }) {
     return async (req, res) => {
         try {
             const authorId = req.session.userId;
@@ -202,15 +202,19 @@ function dayRoleHandler({ field, subject, label, taken }) {
 
             const department = userDoc.jobInformation?.department || null;
 
-            // Asignar exige un departamento habilitado y que nadie más tenga el rol en ese turno.
+            // Asignar exige un departamento habilitado y que en ese turno queden menos de
+            // DAY_ROLE_LIMIT personas con el rol (dos encargados y dos auxiliares por turno).
             if (value) {
                 if (!DAY_ROLE_DEPARTMENTS.includes(department)) {
                     return res.status(400).json({ status: 400, error: 'Bad request', message: `${subject} del día solo aplica a: ${DAY_ROLE_DEPARTMENTS.join(', ')}.` });
                 }
 
-                const holder = await findDayRoleHolder({ field, userDoc, date: dateObj, department });
-                if (holder) {
-                    return res.status(409).json({ status: 409, error: 'Conflict', message: `Ya hay ${label} ${String(holder.shift).toLowerCase()} ${taken} ese día en ${department}: ${holder.holderName}.` });
+                const full = await findFullDayRole({ field, userDoc, date: dateObj, department });
+                if (full) {
+                    const names = full.holderNames.length > 1
+                        ? `${full.holderNames.slice(0, -1).join(', ')} y ${full.holderNames.at(-1)}`
+                        : full.holderNames[0];
+                    return res.status(409).json({ status: 409, error: 'Conflict', message: `El turno ${String(full.shift).toLowerCase()} de ${department} ya tiene sus ${DAY_ROLE_LIMIT} ${plural} ese día: ${names}.` });
                 }
             }
 
@@ -232,10 +236,10 @@ function dayRoleHandler({ field, subject, label, taken }) {
 }
 
 // Asigna o quita la guardia del día.
-controller.setOnDuty = dayRoleHandler({ field: 'onDuty', subject: 'La guardia', label: 'guardia', taken: 'asignada' });
+controller.setOnDuty = dayRoleHandler({ field: 'onDuty', subject: 'La guardia', plural: 'encargados de turno' });
 
 // Asigna o quita el auxiliar del día.
-controller.setAuxiliary = dayRoleHandler({ field: 'auxiliary', subject: 'El auxiliar', label: 'auxiliar', taken: 'asignado' });
+controller.setAuxiliary = dayRoleHandler({ field: 'auxiliary', subject: 'El auxiliar', plural: 'auxiliares' });
 
 
 // Personal de hoy con su jornada efectiva, marcajes y roles (panel analítico).

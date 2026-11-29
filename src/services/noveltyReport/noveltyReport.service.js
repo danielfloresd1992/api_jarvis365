@@ -120,15 +120,21 @@ async function getOnDutyByShift(startMoment) {
         const db = usersById.get(String(b.userId))?.jobInformation?.department === 'Operaciones' ? 0 : 1;
         return da - db;
     });
+    // Cada turno puede tener hasta dos encargados por departamento (DAY_ROLE_LIMIT): se nombran todos los del
+    // departamento que sale primero en ese turno (Operaciones si tiene), «Ana Pérez y Luis Gómez»
+    const names = { diurno: [], nocturno: [] };
+    const departmentOf = { diurno: null, nocturno: null };
     for (const record of sorted) {
         const user = usersById.get(String(record.userId));
         if (!user) continue;
         const fullName = `${user.name} ${user.surName ?? ''}`.trim();
-        const shift = resolveShift(user.workSchedule, record);
-        if (shift === 'Nocturno') { if (!result.nocturno) result.nocturno = fullName; }
-        else { if (!result.diurno) result.diurno = fullName; }
+        const key = resolveShift(user.workSchedule, record) === 'Nocturno' ? 'nocturno' : 'diurno';
+        const department = user.jobInformation?.department ?? null;
+        if (names[key].length === 0) departmentOf[key] = department;
+        if (department === departmentOf[key]) names[key].push(fullName);
     }
-    return result;
+    const joinNames = (list) => (list.length === 0 ? null : list.length === 1 ? list[0] : `${list.slice(0, -1).join(', ')} y ${list.at(-1)}`);
+    return { diurno: joinNames(names.diurno), nocturno: joinNames(names.nocturno) };
 }
 
 const emptyCounts = () => ({ total: 0, positivas: 0, negativas: 0, ignoradas: 0, enviadas: 0, diurno: 0, nocturno: 0 });

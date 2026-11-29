@@ -145,13 +145,14 @@ const AttendanceSchema = new mongoose.Schema({
         default: []
     },
 
-    // Guardia del día: una por departamento, fecha y turno (lo valida /attendance/on-duty).
+    // Guardia o encargado de turno del día: hasta dos por departamento, fecha y turno
+    // (DAY_ROLE_LIMIT; lo valida /attendance/on-duty).
     onDuty: {
         type: Boolean,
         default: false
     },
 
-    // Auxiliar del día: misma regla que onDuty (lo valida /attendance/auxiliary).
+    // Auxiliar del día: misma regla que onDuty, hasta dos (lo valida /attendance/auxiliary).
     auxiliary: {
         type: Boolean,
         default: false

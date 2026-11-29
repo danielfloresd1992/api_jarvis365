@@ -5,11 +5,17 @@ import { etiquetaRol, claveDia, fechaCorta } from '../../user/scheduleLabels.lib
 import { dayRuleOf, resolveShift } from './workday.lib.js';
 import { withAuditUsers } from './attendanceRecord.service.js';
 
-// Roles del día: guardia (onDuty) y auxiliar (auxiliary). Son independientes
-// entre sí, y cada uno lo tiene UNA sola persona por departamento, fecha y turno.
+// Roles del día: guardia o encargado de turno (onDuty) y auxiliar (auxiliary).
+// Son independientes entre sí, y cada uno lo pueden tener hasta DAY_ROLE_LIMIT
+// personas por departamento, fecha y turno.
 
 // Departamentos donde existen los roles del día.
 export const DAY_ROLE_DEPARTMENTS = ['Operaciones', 'Reportes', 'Sistemas y desarrollo'];
+
+// Cuántas personas pueden tener cada rol en un mismo departamento, fecha y turno:
+// dos encargados de turno y dos auxiliares en el diurno, y otros dos y dos en el
+// nocturno. Antes era una sola persona por rol y turno.
+export const DAY_ROLE_LIMIT = 2;
 
 
 // Turno de un empleado en una fecha. Aquí el override cuenta aunque no traiga workType.
@@ -17,9 +23,10 @@ const shiftOn = (workSchedule, record, dayNumber) =>
     resolveShift(record?.scheduleOverride, dayRuleOf(workSchedule?.scheduleByDay, dayNumber), workSchedule);
 
 
-// Busca a otra persona del mismo departamento y turno que ya tenga el rol ese día.
-// Devuelve { holderName, shift } o null si el rol está libre.
-export async function findDayRoleHolder({ field, userDoc, date, department }) {
+// Busca a las demás personas del mismo departamento y turno que ya tienen el rol ese día.
+// Devuelve { holderNames, shift } si ya están las DAY_ROLE_LIMIT, o null si queda sitio.
+// Quien ya tiene el rol no se cuenta a sí mismo: volver a asignárselo no choca.
+export async function findFullDayRole({ field, userDoc, date, department }) {
     const dayNumber = date.getUTCDay();
 
     const targetRecord = await AttendanceModel.findOne({ userId: userDoc._id, date })
@@ -38,16 +45,15 @@ export async function findDayRoleHolder({ field, userDoc, date, department }) {
     }).select('userId scheduleOverride').lean();
 
     const deptUsersById = new Map(deptUsers.map(u => [String(u._id), u]));
-    const conflict = candidates.find(rec => {
-        const holder = deptUsersById.get(String(rec.userId));
-        return holder && shiftOn(holder.workSchedule, rec, dayNumber) === targetShift;
-    });
-    if (!conflict) return null;
+    const holders = candidates
+        .map(rec => ({ rec, holder: deptUsersById.get(String(rec.userId)) }))
+        .filter(({ rec, holder }) => holder && shiftOn(holder.workSchedule, rec, dayNumber) === targetShift)
+        .map(({ holder }) => holder);
+    if (holders.length < DAY_ROLE_LIMIT) return null;
 
-    const holder = deptUsersById.get(String(conflict.userId));
-    const holderName = holder?.name ? `${holder.name} ${holder.surName || ''}`.trim() : 'otro usuario';
+    const holderNames = holders.map(holder => (holder.name ? `${holder.name} ${holder.surName || ''}`.trim() : 'otro usuario'));
 
-    return { holderName, shift: targetShift };
+    return { holderNames, shift: targetShift };
 }
 
 
