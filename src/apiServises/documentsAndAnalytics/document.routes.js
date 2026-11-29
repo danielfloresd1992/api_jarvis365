@@ -10,7 +10,8 @@ import { normalizeAccess } from '../access/access.lib.js';
 import { config } from 'dotenv';
 import { join } from 'path';
 import { io } from '../../services/socket/io.js';
-import { validateSession, validateSessionAndUserSuper } from '../../middleware/validateSessionAndUser.js';
+import { validateSession, validateSessionAndUserSuper, validateDayRoleUser } from '../../middleware/validateSessionAndUser.js';
+import { completeDocument } from './reportCompleted.lib.js';
 import { uploadConfigReport, dirConfigImgReport, uploadReportDocument, dirPageImgReport } from '../../util/multer.js';
 import SMU_MODEL from '../auth/auth.model.js';
 import UserModel from '../user/user.model.js';
@@ -382,6 +383,33 @@ routerDocument.put(`${nameApi}/document`, validateSession, async (req, res) => {
 
 
 // documentSchemaComplete
+
+
+// POST /document/:id/complete — reportes365 lo llama cada vez que genera el PDF del informe. La primera vez lo deja
+// completado (status 'completed', completedAt, completedBy) y, si es un informe diario, avisa a los clientes que ven
+// ese local en insights365 (reportCompleted.lib.js); las siguientes solo cuentan la exportación (pdfExports).
+// Generar el PDF es solo del encargado de turno o del auxiliar del día: validateDayRoleUser.
+routerDocument.post(`${nameApi}/document/:id/complete`, validateSession, validateDayRoleUser, asyncHandler(async (req, res) => {
+    const { id } = req.params;
+    if (!Types.ObjectId.isValid(id)) return res.status(400).json({ status: 400, error: 'Bad request', message: 'Id invalid' });
+
+    const name = `${req.session.dataUser?.name ?? ''} ${req.session.dataUser?.surName ?? ''}`.trim() || req.session.name || '';
+    const result = await completeDocument(id, { userId: req.session.userId, name });
+    if (!result) return res.status(404).json({ error: 'Document not found', status: 404, message: `There is no document associated with the ${id} _id` });
+
+    const { document, firstTime } = result;
+    return res.status(200).json({
+        status: 200,
+        firstTime,
+        document: {
+            _id: document._id,
+            status: document.status,
+            completedAt: document.completedAt,
+            completedBy: document.completedBy,
+            pdfExports: document.pdfExports,
+        },
+    });
+}));
 
 
 routerDocument.put(`${nameApi}/document/update/:id`, validateSession, asyncHandler(async (req, res) => {  //default

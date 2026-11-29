@@ -56,9 +56,10 @@ const NotificationSchema = new mongoose.Schema({
     //              horas extras, entrada y salida
     //   resource → establecimientos y franquicias
     //   system   → anuncios de la plataforma
+    //   report   → informes completados en reportes365 (para insights365)
     family: {
         type: String,
-        enum: ['schedule', 'resource', 'system', 'attendance', 'comment', 'menu', 'bonus', 'alert', 'general'],
+        enum: ['schedule', 'resource', 'system', 'attendance', 'comment', 'menu', 'bonus', 'alert', 'report', 'general'],
         default: 'general',
         index: true,
     },

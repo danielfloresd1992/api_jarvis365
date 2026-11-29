@@ -31,6 +31,7 @@ import './alert.strategies.js';        // alertas de demoras e incidencias para 
 import './attendance.strategies.js';   // marcaje: entrada y salida del propio empleado
 import './comment.strategies.js';      // notas escritas sobre el día de otra persona
 import './menu.strategies.js';         // alertas y su bonificación (dos familias)
+import './report.strategies.js';       // informes nuevos (PDF generado en reportes365) para los clientes (insights365)
 import './resource.strategies.js';     // establecimientos y franquicias
 import './schedule.strategies.js';     // horario, horas extras y solicitudes de cambio
 import './system.strategies.js';       // anuncios de la plataforma
