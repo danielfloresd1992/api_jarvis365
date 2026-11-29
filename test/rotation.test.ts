@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rotationValidate, rotationQueryValidate, rotationTargetValidate, dayToDate, MAX_RANGE_DAYS, SHIFTS, ROTATION_STATUSES, syncValidate, rotationRemoveValidate, editableValidate } from '../src/apiServises/rotation/rotation.schema.js';
-import { applyEdit, targetOf, isTakeOutTable, rotationEvent, ROTATION_METHODS, PEOPLE, addTouchTo, removeTouchFrom, abandonedOf, operationalDaysOf, syncOutcome, applySync, SYNC_ACTIONS, rotationSyncEvent } from '../src/apiServises/rotation/rotation.lib.js';
+import { applyEdit, correctTouchManager, correctTouchTime, targetOf, isTakeOutTable, rotationEvent, ROTATION_METHODS, PEOPLE, addTouchTo, removeTouchFrom, abandonedOf, operationalDaysOf, syncOutcome, applySync, SYNC_ACTIONS, rotationSyncEvent } from '../src/apiServises/rotation/rotation.lib.js';
 import RotationModel from '../src/apiServises/rotation/rotation.model.js';
 import { operationalDateOf } from '../src/apiServises/dvrFailure/dvrFailure.lib.ts';
 
@@ -943,4 +943,136 @@ test('verifiedEntryOf: bloquea la que la verificación marcó (está o no está,
     assert.equal(verifiedEntryOf(verificacion, 'r9'), null, 'no está en la verificación');
     assert.equal(verifiedEntryOf(null, 'r1'), null, 'no hay verificación');
     assert.match(VERIFIED_LOCK_MESSAGE, /ya se verificó/);
+});
+
+
+// ── SOLO SU AUTOR LA CAMBIA, Y LO VERIFICADO QUEDA FIJO (pedido del usuario, 2026-11-29) ──
+
+test('lockOf: la mesa y Ocupa si la verificación marcó la rotación, y los toques que marcó', async () => {
+    const { lockOf, entryOf } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const marca = { status: 'confirmed' };
+    const verificacion = {
+        rotations: [
+            { rotation: 'r1', first: marca, second: null, touches: [{ touch: 't1', first: null, second: marca }, { touch: 't2', first: null, second: null }] },
+            { rotation: { _id: 'r2' }, first: null, second: null, touches: [{ touch: 't3', first: marca, second: null }] },
+        ],
+    };
+    const primera = lockOf(entryOf(verificacion, 'r1'));
+    assert.equal(primera.verified, true);
+    assert.deepEqual([...primera.touches], ['t1']);
+
+    const segunda = lockOf(entryOf(verificacion, 'r2'));
+    assert.equal(segunda.verified, false, 'sin marca en la rotación, su mesa se cambia');
+    assert.deepEqual([...segunda.touches], ['t3'], 'pero el toque marcado no');
+
+    const ninguna = lockOf(entryOf(null, 'r1'));
+    assert.equal(ninguna.verified, false);
+    assert.equal(ninguna.touches.size, 0);
+});
+
+test('editProblem: solo su autor la cambia; la mesa, Ocupa y los toques marcados, ni él', async () => {
+    const { editProblem, AUTHOR_ONLY_MESSAGE, VERIFIED_LOCK_MESSAGE } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const rotacion = { _id: ID, createdBy: ID };
+    const fijo = { verified: true, touches: new Set(['t1']) };
+
+    assert.deepEqual(editProblem({ rotation: rotacion, userId: OTRO }), { status: 403, message: AUTHOR_ONLY_MESSAGE });
+    assert.equal(editProblem({ rotation: { ...rotacion, createdBy: { _id: ID, name: 'Ana' } }, userId: ID }), null, 'con createdBy poblado también');
+    assert.equal(editProblem({ rotation: { ...rotacion, createdBy: null }, userId: ID }).status, 403, 'sin autor no la cambia nadie');
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, fields: ['tableNumber', 'hourOccupies'] }), null, 'sin verificar, su autor lo cambia todo');
+
+    assert.deepEqual(editProblem({ rotation: rotacion, userId: ID, lock: fijo, fields: ['tableNumber'] }), { status: 423, message: VERIFIED_LOCK_MESSAGE });
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, fields: ['hourOccupies'] }).status, 423);
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, fields: ['hourFirstAttention', 'breakUp', 'tableCleaning'] }), null, 'lo demás de la mesa, sí');
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, kind: 'touch', targetId: 't1', fields: ['hourTouch'] }).status, 423);
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, kind: 'touch', targetId: 't2', fields: ['hourTouch'] }), null, 'un toque sin marcar, sí');
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, kind: 'process', targetId: 'p1', fields: ['dishType'] }), null, 'los tickets no los fija');
+    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, lock: fijo, kind: 'process', targetId: 'p1' }).status, 403, 'pero siguen siendo de su autor');
+    assert.match(VERIFIED_LOCK_MESSAGE, /ya se verificó/);
+});
+
+test('holdVerified: lo que sube Mesas no pisa la mesa, Ocupa ni los toques marcados; lo demás entra', async () => {
+    const { holdVerified } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const rotacion = await guardada();
+    rotacion.touch[0].clientId = 'toque-1';
+    rotacion.touch.push({ clientId: 'toque-2', name: 'G2', hourTouch: '10:20:00', hourTouchFinish: '10:20:30' });
+    const fijo = { verified: true, touches: new Set([String(rotacion.touch[0]._id)]) };
+    const llega = { tableNumber: '31', hourOccupies: '10:10:00', breakUp: '11:00:00', touch: [{ clientId: 'toque-2', name: 'G2', hourTouch: '10:21:00', hourTouchFinish: '10:21:30' }] };
+
+    const { incoming, held } = holdVerified(rotacion, llega, fijo);
+    assert.equal(held, true);
+    assert.deepEqual([incoming.tableNumber, incoming.hourOccupies, incoming.breakUp], ['30', '10:09:12', '11:00:00'], 'la mesa y Ocupa se quedan; Desocupa entra');
+    assert.deepEqual(incoming.touch.map(touch => [touch.clientId, touch.hourTouch]), [['toque-2', '10:21:00'], ['toque-1', '10:03:07']], 'el toque sin marcar cambia; el marcado que Mesas quitó vuelve');
+    assert.equal(llega.tableNumber, '31', 'no cambia lo que recibe');
+
+    const cambiado = holdVerified(rotacion, { touch: [{ clientId: 'toque-1', name: 'Otro', hourTouch: '09:00:00' }] }, fijo);
+    assert.equal(cambiado.held, true);
+    assert.deepEqual([cambiado.incoming.touch[0].name, cambiado.incoming.touch[0].hourTouch], ['Daylin Acosta', '10:03:07'], 'el marcado vuelve a como está guardado');
+
+    const igual = { tableNumber: '30', hourOccupies: '10:09:12', touch: [{ clientId: 'toque-1', ref: ID, name: 'Daylin Acosta', hourTouch: '10:03:07', hourTouchFinish: rotacion.touch[0].hourTouchFinish }] };
+    const quieto = holdVerified(rotacion, igual, fijo);
+    assert.equal(quieto.held, false);
+    assert.equal(quieto.incoming, igual, 'lo mismo que lo guardado: tal cual');
+
+    assert.equal(holdVerified(rotacion, llega).incoming, llega, 'sin nada fijo, todo entra');
+});
+
+
+// ── La verificación corrige el gerente de un toque (correctTouchManager, sin Mongo) ──
+// Cambia el ref y el nombre (la placa se busca primero por el ref), y lo anota en `changes`.
+
+test('corregir el gerente de un toque: cambia el ref y el nombre, y lo anota', async () => {
+    const rotacion = await guardada();
+    const toque = rotacion.touch[0];
+    const antes = toque.name;
+    const GERENTE = '507f1f77bcf86cd799439055';
+
+    const cambios = correctTouchManager(rotacion, toque._id, { ref: GERENTE, name: ' Ana Pérez ' }, OTRO);
+    assert.equal(cambios.length, 1);
+    assert.equal(String(toque.ref), GERENTE);
+    assert.equal(toque.name, 'Ana Pérez');
+    const linea = rotacion.changes.at(-1);
+    assert.deepEqual({ property: linea.property, oldValue: linea.oldValue, newValue: linea.newValue, user: String(linea.user), target: String(linea.target) },
+        { property: 'name', oldValue: antes, newValue: 'Ana Pérez', user: OTRO, target: String(toque._id) });
+
+    assert.deepEqual(correctTouchManager(rotacion, toque._id, { ref: GERENTE, name: 'Ana Pérez' }, OTRO), [], 'el mismo gerente no anota nada');
+    const sinBoton = correctTouchManager(rotacion, toque._id, { ref: null, name: 'Ana Pérez' }, OTRO);
+    assert.equal(sinBoton.length, 1, 'quitarle el botón (ref) también es un cambio');
+    assert.equal(toque.ref, null);
+});
+
+test('corregir el gerente: un toque que no es de la rotación, o sin gerente, es un 400', async () => {
+    const rotacion = await guardada();
+    assert.throws(() => correctTouchManager(rotacion, '507f1f77bcf86cd799439099', { name: 'Ana' }, OTRO), /no es de esta rotación/);
+    assert.throws(() => correctTouchManager(rotacion, rotacion.touch[0]._id, { name: '   ' }, OTRO), /Falta el gerente/);
+});
+
+
+// ── La verificación corrige las horas de un toque (correctTouchTime, sin Mongo) ──
+// Una línea en `changes` por cada hora que cambia; el clic de verdad (createdAt) no se toca.
+
+test('corregir las horas de un toque: anota solo las que cambian y no toca el clic de verdad', async () => {
+    const rotacion = await guardada();
+    const toque = rotacion.touch[0];
+    toque.set({ hourTouch: '12:57:49', hourTouchFinish: '12:58:31' });
+    const clic = toque.createdAt;
+    const antes = rotacion.changes.length;
+
+    const cambios = correctTouchTime(rotacion, toque._id, { hourTouch: '12:50:00', hourTouchFinish: '12:50:42' }, OTRO);
+    assert.deepEqual(cambios.map(linea => [linea.property, linea.oldValue, linea.newValue, String(linea.user), String(linea.target)]), [
+        ['hourTouch', '12:57:49', '12:50:00', OTRO, String(toque._id)],
+        ['hourTouchFinish', '12:58:31', '12:50:42', OTRO, String(toque._id)],
+    ]);
+    assert.equal(rotacion.changes.length, antes + 2);
+    assert.deepEqual([toque.hourTouch, toque.hourTouchFinish], ['12:50:00', '12:50:42']);
+    assert.equal(toque.createdAt, clic);
+
+    const soloFin = correctTouchTime(rotacion, toque._id, { hourTouch: '12:50:00', hourTouchFinish: '12:51:00' }, OTRO);
+    assert.deepEqual(soloFin.map(linea => linea.property), ['hourTouchFinish'], 'si solo cambia el fin, una línea');
+    assert.deepEqual(correctTouchTime(rotacion, toque._id, { hourTouch: '12:50:00', hourTouchFinish: '12:51:00' }, OTRO), [], 'las mismas horas no anotan nada');
+});
+
+test('corregir las horas: un toque que no es de la rotación, o sin inicio, es un 400', async () => {
+    const rotacion = await guardada();
+    assert.throws(() => correctTouchTime(rotacion, '507f1f77bcf86cd799439099', { hourTouch: '12:00:00' }, OTRO), /no es de esta rotación/);
+    assert.throws(() => correctTouchTime(rotacion, rotacion.touch[0]._id, { hourTouch: '' }, OTRO), /Falta la hora de inicio/);
 });

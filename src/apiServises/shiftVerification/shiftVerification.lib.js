@@ -133,7 +133,9 @@ function syncTouches(touchEntries, touches) {
 export function syncEntries(entries, rotations) {
     const byId = new Map(rotations.map(rotation => [String(rotation._id), rotation]));
 
-    const kept = entries.filter(entry => byId.has(String(entry.rotation)) || entry.origin === 'verification');
+    //  Cada rotación, una sola vez (uniqueEntries): recoverRotation la metía dos veces hasta el 2026-11-29
+    const unique = uniqueEntries(entries);
+    const kept = unique.filter(entry => byId.has(String(entry.rotation)) || entry.origin === 'verification');
     const known = new Set(kept.map(entry => String(entry.rotation)));
     const added = rotations
         .filter(rotation => !known.has(String(rotation._id)))
@@ -144,7 +146,48 @@ export function syncEntries(entries, rotations) {
         return rotation ? { ...entry, touches: syncTouches(entry.touches ?? [], rotation.touch ?? []) } : entry;
     });
 
-    return { entries: synced, added: added.length, removed: entries.length - kept.length };
+    return { entries: synced, added: added.length, removed: unique.length - kept.length };
+}
+
+// preferredOf = «de dos entradas de lo mismo, la que manda»: la que añadió la verificación (origin 'verification',
+// ya marcada como en el video), o si no, la primera. Devuelve [la que manda, la otra].
+const preferredOf = (current, incoming) => (current.origin === 'verification' || incoming.origin !== 'verification'
+    ? [current, incoming]
+    : [incoming, current]);
+
+// withMarksOf = «una entrada con las marcas que le falten tomadas de la otra»: lo marcado en cualquiera de las dos
+// no se pierde
+const withMarksOf = (base, other) => ({ ...base, first: base.first ?? other.first ?? null, second: base.second ?? other.second ?? null });
+
+// uniqueEntries = «cada rotación de la verificación una sola vez», y en cada una cada toque una sola vez
+// Hasta el 2026-11-29, recoverRotation creaba la rotación ANTES de poner la verificación al día: la puesta al día ya
+// la encontraba y la metía como del operador, sin marcar, y luego entraba otra vez como recuperada («se crean dos»).
+// Al juntarlas manda la recuperada (preferredOf), con las marcas que tuviera cualquiera de las dos, y sus toques se
+// juntan igual. Se queda en el sitio de la primera. Recibe y devuelve entradas en objetos planos.
+export function uniqueEntries(entries) {
+    const byRotation = new Map();
+    for (const entry of entries ?? []) {
+        const key = String(entry.rotation?._id ?? entry.rotation);
+        const current = byRotation.get(key);
+        if (!current) {
+            byRotation.set(key, entry);
+            continue;
+        }
+        const [base, other] = preferredOf(current, entry);
+        const touches = new Map();
+        for (const touchEntry of [...(base.touches ?? []), ...(other.touches ?? [])]) {
+            const touchKey = String(touchEntry.touch);
+            const known = touches.get(touchKey);
+            if (!known) {
+                touches.set(touchKey, touchEntry);
+                continue;
+            }
+            const [touchBase, touchOther] = preferredOf(known, touchEntry);
+            touches.set(touchKey, withMarksOf(touchBase, touchOther));
+        }
+        byRotation.set(key, { ...withMarksOf(base, other), touches: [...touches.values()] });
+    }
+    return [...byRotation.values()];
 }
 
 // setEntries = «poner en la verificación (el documento de Mongoose) sus entradas al día» (las de syncEntries), sin

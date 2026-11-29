@@ -303,6 +303,51 @@ export async function addTouchTo(rotation, body, userId) {
 }
 
 
+// correctTouchManager = «cambiar el gerente de un toque» (un documento de Mongoose): lo corrige la verificación,
+// cuando alguien marcó el gerente que no era. Cambia las dos cosas —su `ref` (el gerente del local) y su `name`—
+// porque la placa del toque (G1, A2…) se busca primero por el `ref`: cambiar solo el nombre dejaría la placa del
+// gerente equivocado. Anota en `changes` una línea con la propiedad 'name', del nombre de antes al nuevo. No guarda.
+// Devuelve las líneas anotadas ([] si era el mismo gerente). Lanza un ValidationError —400— si el toque no es de esta
+// rotación o falta el gerente.
+export function correctTouchManager(rotation, touchId, { ref = null, name }, userId) {
+    const touch = rotation.touch.id(touchId);
+    if (!touch) throw new yup.ValidationError('Ese toque no es de esta rotación');
+
+    const newName = String(name ?? '').trim();
+    if (!newName) throw new yup.ValidationError('Falta el gerente del toque');
+
+    const sameManager = String(touch.ref ?? '') === String(ref ?? '') && touch.name === newName;
+    if (sameManager) return [];
+
+    const change = { user: userId, target: touch._id, property: 'name', oldValue: touch.name, newValue: newName };
+    touch.set({ ref: ref ?? null, name: newName });
+    rotation.changes.push(change);
+    return [change];
+}
+
+
+// correctTouchTime = «cambiar las horas de un toque» (un documento de Mongoose): las corrige la verificación, cuando
+// el operador apuntó el toque a otra hora de la que se ve en el video (pedido del usuario). Anota en `changes` una
+// línea por cada hora que cambia ('hourTouch', 'hourTouchFinish'). `createdAt` —el clic de verdad— no cambia. No
+// guarda. Devuelve las líneas anotadas ([] si no cambió nada). Lanza un ValidationError —400— si el toque no es de
+// esta rotación o falta el inicio.
+export function correctTouchTime(rotation, touchId, { hourTouch, hourTouchFinish = '' }, userId) {
+    const touch = rotation.touch.id(touchId);
+    if (!touch) throw new yup.ValidationError('Ese toque no es de esta rotación');
+    if (!hourTouch) throw new yup.ValidationError('Falta la hora de inicio del toque');
+
+    const next = { hourTouch, hourTouchFinish: hourTouchFinish ?? '' };
+    const changes = Object.entries(next)
+        .filter(([property, value]) => (touch[property] ?? '') !== value)
+        .map(([property, value]) => ({ user: userId, target: touch._id, property, oldValue: touch[property] ?? '', newValue: value }));
+    if (changes.length === 0) return [];
+
+    touch.set(next);
+    rotation.changes.push(...changes);
+    return changes;
+}
+
+
 // removeTouchFrom = «quitar un toque de una rotación guardada», señalado por su _id
 // Devuelve el toque quitado. Lanza un ValidationError (400) si ese toque no es de esta rotación.
 export function removeTouchFrom(rotation, touchId, userId) {
@@ -352,14 +397,103 @@ export async function addProcessTo(rotation, body, userId) {
 // REMOVED_METHOD = «el aviso en vivo de una rotación borrada»: '<nombre del local>-delete', con su _id
 export const REMOVED_METHOD = 'delete';
 
-// ── UNA ROTACIÓN YA VERIFICADA NO SE CORRIGE ──────────────────────────
-// Pedido del usuario (2026-11-28): «las rotaciones que se verifiquen confirmadas o negadas por el verificador se deben
-// bloquear para que no las pueda editar nadie». En cuanto una verificación de turno la marca —está o no está en el
-// video, en la 1 o en la 2—, la rotación guardada queda cerrada: ni su mesa, ni sus horas, ni sus tickets, ni sus
-// toques. Lo que cambia la propia verificación (recuperar un toque del video) sigue entrando por su camino.
+// ── LO QUE SE PUEDE CAMBIAR DE UNA ROTACIÓN ───────────────────────────
+// Pedido del usuario (2026-11-29, en Mesas y en Registros; antes, desde el 2026-11-28, una verificada se bloqueaba
+// entera):
+//   · SOLO QUIEN LA CREÓ la cambia (isAuthor): los demás la ven, pero no la tocan. 403 (AUTHOR_ONLY_MESSAGE).
+//   · En cuanto la verificación de turno la marca —está o no está en el video, en la 1 o en la 2—, ni él: su número de
+//     mesa y su Ocupa (VERIFIED_FIELDS) y cada toque que la verificación marcó quedan FIJOS. 423
+//     (VERIFIED_LOCK_MESSAGE). Lo demás —1ra atención, Desocupa, Limpieza, tickets y toques nuevos— sigue abierto a su
+//     autor: una mesa en vivo se verifica mientras sigue ocupada, y hay que poder terminarla.
+// Lo que cambia la propia verificación (corregir la mesa o un toque, recuperar uno del video) entra por su camino
+// (/shift-verification), sin estas reglas: lo hace quien verifica, que no es el autor.
 
-// VERIFIED_LOCK_MESSAGE = «por qué no se puede corregir»: lo que lee el operador
-export const VERIFIED_LOCK_MESSAGE = 'Esta rotación ya se verificó en Client365: ya no se puede corregir';
+// VERIFIED_FIELDS = «lo de la rotación misma que la verificación deja fijo»
+export const VERIFIED_FIELDS = ['tableNumber', 'hourOccupies'];
+
+// VERIFIED_LOCK_MESSAGE = «por qué no se puede cambiar lo verificado»: lo que lee el operador
+export const VERIFIED_LOCK_MESSAGE = 'Esta rotación ya se verificó en Client365: la mesa, Ocupa y los toques verificados ya no se cambian';
+
+// AUTHOR_ONLY_MESSAGE = «por qué no se puede cambiar la rotación de otro»
+export const AUTHOR_ONLY_MESSAGE = 'Solo quien creó esta rotación la puede cambiar';
+
+// entryOf = «lo que la verificación de turno anotó de esta rotación» (su entrada, marcada o no), o null si no está
+export const entryOf = (verification, rotationId) => verification?.rotations?.find(item => String(item.rotation?._id ?? item.rotation) === String(rotationId)) ?? null;
+
+// lockOf = «lo que la verificación dejó fijo en una rotación»: { verified, touches }. `verified` si marcó la rotación
+// (su mesa y su Ocupa quedan fijas); `touches`, el Set de los _id de los toques que marcó. Recibe su entrada (entryOf).
+export function lockOf(entry) {
+    const marked = (item) => Boolean(item?.first || item?.second);
+    return {
+        verified: marked(entry),
+        touches: new Set((entry?.touches ?? []).filter(marked).map(touch => String(touch.touch))),
+    };
+}
+
+// NO_LOCK = «nada fijo»: la rotación no está en ninguna verificación, o nadie la ha marcado
+export const NO_LOCK = Object.freeze({ verified: false, touches: new Set() });
+
+// editProblem = «por qué no se puede hacer este cambio en una rotación», { status, message }, o null si se puede.
+// Recibe la rotación, quién lo pide, lo fijo (lockOf), qué se toca ('rotation' | 'process' | 'touch', con su _id) y,
+// en la rotación misma, qué propiedades.
+export function editProblem({ rotation, userId, lock = NO_LOCK, kind = 'rotation', targetId = null, fields = [] }) {
+    if (!isAuthor(rotation, userId)) return { status: 403, message: AUTHOR_ONLY_MESSAGE };
+    if (kind === 'rotation' && lock.verified && fields.some(field => VERIFIED_FIELDS.includes(field))) return { status: 423, message: VERIFIED_LOCK_MESSAGE };
+    if (kind === 'touch' && targetId && lock.touches.has(String(targetId))) return { status: 423, message: VERIFIED_LOCK_MESSAGE };
+    return null;
+}
+
+// TOUCH_FIELDS = «lo de un toque que viaja de Mesas», lo que se compara y se devuelve al dejarlo fijo
+const TOUCH_FIELDS = ['clientId', 'ref', 'name', 'hourTouch', 'hourTouchFinish', 'createdAt', 'recovered'];
+
+// plainTouch = «un toque guardado, como lo sube Mesas» (sin su _id: keepIds se lo vuelve a poner por su clientId)
+const plainTouch = (touch) => Object.fromEntries(TOUCH_FIELDS.filter(field => touch?.[field] !== undefined).map(field => [field, touch[field]]));
+
+// sameTouch = «un toque de Mesas dice lo mismo que el guardado» en lo que se ve: gerente y horas
+const sameTouch = (incoming, stored) => String(incoming?.ref ?? '') === String(stored?.ref ?? '') && (incoming?.name ?? '') === (stored?.name ?? '')
+    && (incoming?.hourTouch ?? '') === (stored?.hourTouch ?? '') && (incoming?.hourTouchFinish ?? '') === (stored?.hourTouchFinish ?? '');
+
+// holdVerified = «lo que sube Mesas, sin tocar lo que la verificación dejó fijo» (PUT /rotation/client=)
+// Recibe la rotación guardada, lo que llega (ya validado) y lo fijo (lockOf). Devuelve { incoming, held }: lo que llega
+// con la mesa y Ocupa de la guardada (si está verificada) y con cada toque marcado tal cual está guardado —también si
+// Mesas lo quitó—, y `held` si hubo que dejar algo como estaba: entonces Mesas tiene que recibir la del servidor.
+// Pasa en carreras: un cambio hecho sin internet, o antes de que a Mesas le llegara la marca.
+export function holdVerified(rotation, incoming, lock = NO_LOCK) {
+    let held = false;
+    const kept = { ...incoming };
+
+    if (lock.verified) {
+        for (const field of VERIFIED_FIELDS) {
+            if (kept[field] === undefined || kept[field] === rotation[field]) continue;
+            kept[field] = rotation[field];
+            held = true;
+        }
+    }
+
+    if (Array.isArray(kept.touch) && lock.touches.size > 0) {
+        const fixed = (rotation.touch ?? []).filter(touch => lock.touches.has(String(touch._id)));
+        const byClient = new Map(fixed.filter(touch => touch.clientId).map(touch => [String(touch.clientId), touch]));
+        const seen = new Set();
+
+        kept.touch = kept.touch.map((touch) => {
+            const stored = touch?.clientId ? byClient.get(String(touch.clientId)) : null;
+            if (!stored) return touch;
+            seen.add(String(stored._id));
+            if (sameTouch(touch, stored)) return touch;
+            held = true;
+            return plainTouch(stored);
+        });
+
+        //  Los marcados que Mesas quitó vuelven
+        for (const stored of fixed) {
+            if (seen.has(String(stored._id))) continue;
+            kept.touch.push(plainTouch(stored));
+            held = true;
+        }
+    }
+
+    return { incoming: held ? kept : incoming, held };
+}
 
 // verifiedEntryOf = «lo que dijo la verificación de esta rotación», si dijo algo: su entrada, con la marca de la 1 o de
 // la 2. null si no está en la verificación o no la ha marcado nadie. Recibe la verificación de turno (plana o null).
@@ -369,8 +503,8 @@ export function verifiedEntryOf(verification, rotationId) {
 }
 
 
-// isAuthor = «quien pide es quien guardó la rotación» (createdBy, poblado o no). Solo él la puede borrar (pedido del
-// usuario, 2026-11-28).
+// isAuthor = «quien pide es quien creó la rotación» (createdBy, poblado o no). Solo él la puede borrar (pedido del
+// usuario, 2026-11-28) y, desde el 2026-11-29, cambiar (editProblem).
 export function isAuthor(rotation, userId) {
     const author = rotation?.createdBy?._id ?? rotation?.createdBy;
     return Boolean(author && userId) && String(author) === String(userId);

@@ -28,7 +28,10 @@ export const ORIGINS = ['operator', 'verification'];
 //   mark                              marcó (o desmarcó) una rotación o un toque: de qué a qué
 //   recoverRotation / recoverTouch    añadió una rotación o un toque que el operador no anotó
 //   close                             cerró la verificación
-export const HISTORY_ACTIONS = ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close'];
+//   correctTable                      corrigió el número de mesa de una rotación (from → to)
+//   correctManager                    corrigió el gerente de un toque (el nombre de antes → el nuevo)
+//   correctTouchTime                  corrigió las horas de un toque ('12:57:49–12:58:31' → '12:50:00–12:50:42')
+export const HISTORY_ACTIONS = ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime'];
 
 // DELAY_KINDS = «las demoras de una mesa»: de primera atención (de Ocupa a 1ra atención) y de limpieza (de Desocupa
 // a Limpieza)
@@ -126,6 +129,62 @@ export const recoveredTouchValidate = yup.object({
     name: yup.string().trim().required('Falta el gerente del toque'),
     hourTouch: clock('Falta la hora de inicio del toque (HH:MM:SS)'),
     hourTouchFinish: time(),
+});
+
+
+// touchIdValidate = «el _id de un toque», el de la ruta de la corrección del gerente
+export const touchIdValidate = objectId('El id del toque debe ser un ObjectId válido')
+    .required('Falta el id del toque');
+
+
+// ── PUT /shift-verification/id=<_id>/rotation=<_id>: corregir el número de mesa (lo vio mal el operador) ──
+// Es de una mesa: no se convierte en un pedido para llevar ('#110'), que no se verifica.
+
+export const tableCorrectionValidate = yup.object({
+    pass: pass(),
+    tableNumber: yup.string().trim()
+        .required('Falta el número de mesa')
+        .max(20, 'El número de mesa va en 20 caracteres como mucho')
+        .test('table', 'Una rotación de la verificación es de una mesa, no un pedido para llevar', value => !String(value ?? '').startsWith('#')),
+});
+
+
+// ── PUT /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>: corregir el gerente de un toque ──
+// (alguien marcó el gerente que no era). `ref` es el gerente del local (su _id) o null si no tiene botón; `name`, su
+// nombre, como el de un toque al guardarlo.
+
+export const managerCorrectionValidate = yup.object({
+    pass: pass(),
+    ref: objectId('El gerente del toque debe ser un ObjectId válido').nullable().default(null),
+    name: yup.string().trim().required('Falta el gerente del toque'),
+});
+
+
+// ── PUT /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>/time: corregir las horas de un toque ──
+// (pedido del usuario: «también poder editar el tiempo de la mesa», en los toques: el operador lo apuntó a otra hora
+// de la que se ve en el video). El inicio no puede faltar; el fin puede ir vacío (los toques de antes de existir el
+// campo) y, si va, no puede ser anterior al inicio en el orden del día operativo: antes de las 08:00 es de la
+// madrugada siguiente.
+
+// OPENS_AT_SECONDS = «a qué hora abre la jornada», en segundos desde las 00:00 (OPENS_AT en shiftVerification.lib.js)
+const OPENS_AT_SECONDS = 8 * 3600;
+
+// operationalOrder = «una hora 'HH:MM:SS' en el orden del día operativo», en segundos; null si no es una hora
+const operationalOrder = (clockText) => {
+    const match = /^(\d{2}):(\d{2}):(\d{2})$/.exec(String(clockText ?? ''));
+    if (!match) return null;
+    const seconds = Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+    return seconds < OPENS_AT_SECONDS ? seconds + 24 * 3600 : seconds;
+};
+
+export const touchTimeCorrectionValidate = yup.object({
+    pass: pass(),
+    hourTouch: clock('Falta la hora de inicio del toque (HH:MM:SS)'),
+    hourTouchFinish: time(),
+}).test('order', 'El toque no puede terminar antes de empezar', (value) => {
+    const start = operationalOrder(value?.hourTouch);
+    const end = operationalOrder(value?.hourTouchFinish);
+    return start === null || end === null || end >= start;
 });
 
 

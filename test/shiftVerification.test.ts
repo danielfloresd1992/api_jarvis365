@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import {
     summaryQueryValidate, openValidate, checkValidate, recoveredRotationValidate, recoveredTouchValidate, closeValidate,
     commentValidate, commentEditValidate, commentIdValidate, COMMENT_MAX,
+    tableCorrectionValidate, managerCorrectionValidate, touchTimeCorrectionValidate, touchIdValidate,
     PASSES, CHECK_STATUSES, ORIGINS, HISTORY_ACTIONS, DELAY_KINDS,
 } from '../src/apiServises/shiftVerification/shiftVerification.schema.js';
 import {
-    secondsOfClock, operationalInstant, dayKeyOf, shiftOfRotation, isVerifiable, majorityCreator, syncEntries, setEntries,
+    secondsOfClock, operationalInstant, dayKeyOf, shiftOfRotation, isVerifiable, majorityCreator, syncEntries, setEntries, uniqueEntries,
     operatorRotations, findEntry, passKey, finalCheck, checkOf, passProgress, passProblem, closeProblem, totalsOf,
     withSummary, summarizeDay, PEOPLE, historyEntry, DEFAULT_LIMIT, limitsOf, elapsedBetween, delaysOf,
     commentProblem, commentOf, commentOwnerProblem,
@@ -455,7 +456,7 @@ test('el historial apunta quién, qué, en cuál de las dos y de qué marca a cu
 });
 
 test('el modelo guarda el historial y rechaza una acción que no existe o sin quién', () => {
-    assert.deepEqual(HISTORY_ACTIONS, ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close']);
+    assert.deepEqual(HISTORY_ACTIONS, ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime']);
     const valid = new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'day', history: [historyEntry({ action: 'close', userId: ANA, pass: 1 })] });
     assert.equal(valid.validateSync(), undefined);
     assert.equal(valid.history[0].action, 'close');
@@ -615,4 +616,74 @@ test('setEntries: tras poner la verificación al día, la marca de un toque se g
     assert.equal(sent[0].touches[0].first.status, 'confirmed');
     assert.equal(sent[0].touches[1].first.status, 'confirmed', 'la del otro toque se queda');
     assert.equal(sent[0].first.status, 'confirmed', 'la de la mesa se queda');
+});
+
+
+// recoverRotation creaba la rotación antes de poner la verificación al día, y la rotación entraba DOS veces: como del
+// operador sin marcar y como recuperada («se crean dos»). La puesta al día las junta.
+test('uniqueEntries: una rotación repetida queda una sola vez, la recuperada, con las marcas de las dos', () => {
+    const OTRA = '507f1f77bcf86cd799439022';
+    const SEGUNDO_TOQUE = '507f1f77bcf86cd799439033';
+    const confirmada = checkOf({ status: 'confirmed', note: 'Recuperada del video' }, VERIFICADORA);
+    const segunda = checkOf({ status: 'confirmed' }, LUIS);
+    const entries = [
+        { rotation: OTRA, origin: 'operator', first: null, second: null, touches: [] },
+        { rotation: ROTACION, origin: 'operator', first: null, second: segunda, touches: [{ touch: TOQUE, origin: 'operator', first: checkOf({ status: 'confirmed' }, ANA), second: null }] },
+        { rotation: ROTACION, origin: 'verification', first: confirmada, second: null, touches: [{ touch: TOQUE, origin: 'operator', first: null, second: null }, { touch: SEGUNDO_TOQUE, origin: 'verification', first: confirmada, second: null }] },
+    ];
+
+    const unique = uniqueEntries(entries);
+    assert.deepEqual(unique.map(entry => String(entry.rotation)), [OTRA, ROTACION], 'una vez cada una, en el sitio de la primera');
+    const merged = unique[1];
+    assert.equal(merged.origin, 'verification', 'manda la recuperada');
+    assert.equal(merged.first.status, 'confirmed');
+    assert.equal(merged.second, segunda, 'la marca de la 2 de la copia no se pierde');
+    assert.deepEqual(merged.touches.map(touch => String(touch.touch)), [TOQUE, SEGUNDO_TOQUE], 'cada toque una vez');
+    assert.equal(merged.touches[0].first.status, 'confirmed', 'el toque marcado en la copia sigue marcado');
+    assert.deepEqual(uniqueEntries(unique), unique, 'sin repetidas, no cambia nada');
+});
+
+test('syncEntries: la rotación recuperada que entró dos veces sale una sola, recuperada y marcada', () => {
+    const recuperada = { _id: ROTACION, shift: 'day', tableNumber: '32', hourOccupies: '10:45:03', recovered: true, touch: [] };
+    const marca = checkOf({ status: 'confirmed', note: 'Recuperada del video' }, VERIFICADORA);
+    const { entries, removed } = syncEntries([
+        { rotation: ROTACION, origin: 'operator', first: null, second: null, touches: [] },
+        { rotation: ROTACION, origin: 'verification', first: marca, second: null, touches: [] },
+    ], [recuperada]);
+
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].origin, 'verification');
+    assert.equal(entries[0].first.status, 'confirmed');
+    assert.equal(removed, 0, 'juntar no cuenta como quitar');
+    assert.deepEqual(passProgress(entries, 1), { checked: 1, total: 1 });
+});
+
+
+// Las correcciones del verificador: el número de mesa (nunca un pedido para llevar) y el gerente de un toque
+test('corregir: el número de mesa va limpio y no puede ser un pedido para llevar', async () => {
+    assert.deepEqual(await tableCorrectionValidate.validate({ pass: 1, tableNumber: ' 21 ' }, OPC), { pass: 1, tableNumber: '21' });
+    await assert.rejects(tableCorrectionValidate.validate({ pass: 1, tableNumber: '#14' }, OPC), /no un pedido para llevar/);
+    await assert.rejects(tableCorrectionValidate.validate({ pass: 1, tableNumber: '   ' }, OPC), /Falta el número de mesa/);
+    await assert.rejects(tableCorrectionValidate.validate({ pass: 3, tableNumber: '21' }, OPC));
+});
+
+test('corregir: el gerente de un toque, con su ref o sin él, y nunca sin nombre', async () => {
+    assert.deepEqual(await managerCorrectionValidate.validate({ pass: 2, ref: ANA, name: ' Ana ' }, OPC), { pass: 2, ref: ANA, name: 'Ana' });
+    assert.deepEqual(await managerCorrectionValidate.validate({ pass: 1, name: 'Placa vieja' }, OPC), { pass: 1, ref: null, name: 'Placa vieja' });
+    await assert.rejects(managerCorrectionValidate.validate({ pass: 1, ref: ANA, name: '' }, OPC), /Falta el gerente/);
+    await assert.rejects(managerCorrectionValidate.validate({ pass: 1, ref: 'no-es-un-id', name: 'Ana' }, OPC), /ObjectId/);
+    await assert.rejects(touchIdValidate.validate('no-es-un-id'), /ObjectId/);
+    assert.equal(await touchIdValidate.validate(TOQUE), TOQUE);
+});
+
+test('corregir: las horas de un toque, con inicio siempre y el fin nunca antes del inicio', async () => {
+    assert.deepEqual(await touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '12:50:00', hourTouchFinish: '12:50:42' }, OPC), { pass: 1, hourTouch: '12:50:00', hourTouchFinish: '12:50:42' });
+    assert.deepEqual(await touchTimeCorrectionValidate.validate({ pass: 2, hourTouch: '12:50:00' }, OPC), { pass: 2, hourTouch: '12:50:00', hourTouchFinish: '' }, 'sin fin, como los toques de antes del campo');
+    assert.deepEqual(await touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '12:50:00', hourTouchFinish: '12:50:00' }, OPC), { pass: 1, hourTouch: '12:50:00', hourTouchFinish: '12:50:00' }, 'puede durar 0');
+    await assert.rejects(touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '', hourTouchFinish: '12:50:42' }, OPC), /Falta la hora de inicio/);
+    await assert.rejects(touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '12:50', hourTouchFinish: '' }, OPC), /HH:MM:SS/);
+    await assert.rejects(touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '12:50:00', hourTouchFinish: '12:49:59' }, OPC), /no puede terminar antes de empezar/);
+    //  Antes de las 08:00 es de la madrugada siguiente: de las 23:59:30 a las 00:00:20 vale; de las 08:00:10 a las 07:59:59, también (es el día siguiente)
+    assert.equal((await touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '23:59:30', hourTouchFinish: '00:00:20' }, OPC)).hourTouchFinish, '00:00:20');
+    await assert.rejects(touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '00:00:20', hourTouchFinish: '23:59:30' }, OPC), /no puede terminar antes de empezar/);
 });

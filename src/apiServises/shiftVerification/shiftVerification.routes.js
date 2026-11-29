@@ -48,6 +48,13 @@ const routerShiftVerification = express.Router();
 //   POST /shift-verification/id=<_id>/rotation=<_id>/touch    body: { pass, ref?, name, hourTouch, hourTouchFinish? }
 //        Recupera un toque del video en esa rotación.
 //
+//   PUT  /shift-verification/id=<_id>/rotation=<_id>                    body: { pass, tableNumber }
+//   PUT  /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>        body: { pass, ref, name }
+//   PUT  /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>/time   body: { pass, hourTouch, hourTouchFinish? }
+//        Las correcciones del verificador (pedido del usuario): el número de mesa de una rotación, el gerente de un
+//        toque y sus horas. Se guardan en la rotación de verdad (con su línea en `changes`, y el aviso a Registros y,
+//        si sigue abierta, a Mesas) y dejan su línea en el historial: correctTable, correctManager, correctTouchTime.
+//
 //   PUT  /shift-verification/id=<_id>/close     body: { pass }
 //        Cierra esa verificación: tiene que estar todo marcado. Quien la cierra queda como su verificador.
 //
@@ -78,6 +85,11 @@ routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/check`, extend
 routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation`, extendSession, validateSession, asyncHandler(controller.recoverRotation));
 
 routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch`, extendSession, validateSession, asyncHandler(controller.recoverTouch));
+
+// Las correcciones del verificador: el número de mesa de una rotación, el gerente de un toque y sus horas (pedido del usuario)
+routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId`, extendSession, validateSession, asyncHandler(controller.correctTable));
+routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch=:touchId`, extendSession, validateSession, asyncHandler(controller.correctManager));
+routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch=:touchId/time`, extendSession, validateSession, asyncHandler(controller.correctTouchTime));
 
 routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/close`, extendSession, validateSession, asyncHandler(controller.closeVerification));
 

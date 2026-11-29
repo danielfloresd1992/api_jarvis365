@@ -5,7 +5,7 @@ import LocalModel from '../local/local.model.js';
 import VerificationSessionModel from '../verificationSession/verificationSession.model.js';
 import UserModel from '../user/user.model.js';
 import { dayToDate } from '../rotation/rotation.schema.js';
-import { addTouchTo, stampServerChange } from '../rotation/rotation.lib.js';
+import { addTouchTo, applyEdit, correctTouchManager, correctTouchTime, stampServerChange } from '../rotation/rotation.lib.js';
 import { emitRotation, notifyOpen } from '../rotation/rotation.socket.js';
 import { guardDecision, PEOPLE as SESSION_PEOPLE } from '../verificationSession/verificationSession.lib.js';
 import { emitSession, emitVerificationSync } from '../verificationSession/verificationSession.socket.js';
@@ -14,6 +14,7 @@ import {
     summaryQueryValidate, marksQueryValidate, openValidate, verificationIdValidate, rotationIdValidate,
     checkValidate, recoveredRotationValidate, recoveredTouchValidate, closeValidate,
     commentValidate, commentEditValidate, commentIdValidate,
+    touchIdValidate, tableCorrectionValidate, managerCorrectionValidate, touchTimeCorrectionValidate,
 } from './shiftVerification.schema.js';
 import {
     isVerifiable, majorityCreator, syncEntries, setEntries, operatorRotations, findEntry, passKey, checkOf,
@@ -269,6 +270,10 @@ controller.recoverRotation = async (req, res) => {
     if (problem) return conflict(res, problem);
     if (await lockedOut(res, verification, body.pass, req.session.userId)) return undefined;
 
+    //  Al día ANTES de crear la rotación: después, la puesta al día ya la encontraría y la metería otra vez, como del
+    //  operador y sin marcar (se creaban dos, hasta el 2026-11-29)
+    await refreshEntries(verification);
+
     const date = operationalInstant(dayKeyOf(verification.operationalDate), body.hourOccupies);
     const now = new Date();
 
@@ -289,7 +294,6 @@ controller.recoverRotation = async (req, res) => {
         tableCleaning: body.tableCleaning,
     });
 
-    await refreshEntries(verification);
     verification.rotations.push({
         rotation: rotation._id,
         origin: 'verification',
@@ -360,6 +364,138 @@ controller.recoverTouch = async (req, res) => {
     announceMarks(verification);
 
     return respond(res, 201, verification);
+};
+
+
+
+// ── LAS CORRECCIONES DE LA VERIFICACIÓN (pedido del usuario, 2026-11-29) ──────────────────────────────────
+// Lo que el operador anotó mal y se ve en el video: el número de mesa de una rotación, o el gerente de un toque («por
+// si alguien colocó un gerente erróneo»). Las hace quien tiene la verificación (lockedOut), mientras esté abierta
+// (passProblem). Se corrige la rotación de verdad: queda en su lista de cambios (`changes`, con quién y cuándo, como
+// las correcciones de Registros), avisa en vivo a Registros y, si sigue abierta, a Mesas (notifyOpen); y en el
+// historial de la verificación, con lo de antes y lo de después. Registros bloquea editar una rotación verificada
+// (lockedByVerification): esto no, porque lo corrige la propia verificación. Sin cambio de verdad, no se escribe
+// nada. Responden con la verificación entera.
+
+// correctionContext = «lo que comparten las dos»: la verificación, que se pueda escribir en ella, que la rotación
+// sea suya (y el toque, si se pide) y la rotación de verdad. Si algo falla, ya respondió y devuelve null.
+const correctionContext = async (req, res, pass, rotationId, touchId = null) => {
+    const verification = await loadVerification(req);
+    if (!verification) { notFound(res, 'No existe esa verificación'); return null; }
+
+    const problem = passProblem(verification, pass);
+    if (problem) { conflict(res, problem); return null; }
+    if (await lockedOut(res, verification, pass, req.session.userId)) return null;
+
+    await refreshEntries(verification);
+    if (!findEntry(verification.rotations, rotationId, touchId)) {
+        notFound(res, touchId ? 'Ese toque no está en esta verificación' : 'Esa rotación no está en esta verificación');
+        return null;
+    }
+
+    const rotation = await RotationModel.findById(rotationId);
+    if (!rotation) { notFound(res, 'No existe esa rotación'); return null; }
+    return { verification, rotation };
+};
+
+// saveCorrection = «guardar una corrección que cambió algo»: la rotación (con su aviso a Registros y, si sigue
+// abierta, a Mesas) y la línea del historial (action: 'correctTable' | 'correctManager' | 'correctTouchTime')
+const saveCorrection = async ({ action, verification, rotation, pass, userId, touch = null, from, to, note }) => {
+    const now = new Date();
+    const open = stampServerChange(rotation, userId, now);
+    await rotation.save();
+    emitRotation('put', rotation);
+    if (open) notifyOpen(rotation);
+
+    verification.history.push(historyEntry({ action, userId, pass, rotation: rotation._id, touch, from, to, note, now }));
+    await verification.save();
+    emitVerificationSync(verification._id, pass);
+    announceMarks(verification);
+};
+
+
+// PUT /shift-verification/id=:id/rotation=:rotationId — corrige el número de mesa de una rotación
+// Body: { pass, tableNumber }. 409 si esa verificación está cerrada; 423 si la tiene otra persona.
+controller.correctTable = async (req, res) => {
+
+    if (!req.session?.userId) return unauthorized(res, 'corregir una rotación');
+
+    const body = await tableCorrectionValidate.validate(req.body, OPTIONS);
+    const rotationId = await rotationIdValidate.validate(req.params.rotationId);
+    const context = await correctionContext(req, res, body.pass, rotationId);
+    if (!context) return undefined;
+    const { verification, rotation } = context;
+
+    const before = rotation.tableNumber;
+    const changes = await applyEdit(rotation, rotation._id, { tableNumber: body.tableNumber }, req.session.userId);
+    if (changes.length > 0) {
+        await saveCorrection({
+            action: 'correctTable', verification, rotation, pass: body.pass, userId: req.session.userId,
+            from: before, to: rotation.tableNumber,
+            note: `Mesa ${before} → ${rotation.tableNumber}${rotation.hourOccupies ? `, la de las ${rotation.hourOccupies}` : ''}`,
+        });
+    }
+    return respond(res, 200, verification);
+};
+
+
+// PUT /shift-verification/id=:id/rotation=:rotationId/touch=:touchId — corrige el gerente de un toque
+// Body: { pass, ref, name } (ref: el gerente del local, o null si no tiene botón). 409 si esa verificación está
+// cerrada; 423 si la tiene otra persona.
+controller.correctManager = async (req, res) => {
+
+    if (!req.session?.userId) return unauthorized(res, 'corregir un toque');
+
+    const body = await managerCorrectionValidate.validate(req.body, OPTIONS);
+    const rotationId = await rotationIdValidate.validate(req.params.rotationId);
+    const touchId = await touchIdValidate.validate(req.params.touchId);
+    const context = await correctionContext(req, res, body.pass, rotationId, touchId);
+    if (!context) return undefined;
+    const { verification, rotation } = context;
+
+    const touch = rotation.touch.id(touchId);
+    const before = touch?.name ?? '';
+    const changes = correctTouchManager(rotation, touchId, { ref: body.ref, name: body.name }, req.session.userId);
+    if (changes.length > 0) {
+        await saveCorrection({
+            action: 'correctManager', verification, rotation, pass: body.pass, userId: req.session.userId, touch: touchId,
+            from: before, to: body.name,
+            note: `Gerente del toque de las ${touch?.hourTouch || 'sin hora'}, ${tableNote(rotation).toLowerCase()}: ${before || 'sin gerente'} → ${body.name}`,
+        });
+    }
+    return respond(res, 200, verification);
+};
+
+
+
+// touchSpan = «las dos horas de un toque en una línea», para el historial: '12:57:49–12:58:31'; sin fin, solo el inicio
+const touchSpan = (start, end) => (end ? `${start}–${end}` : start || 'sin hora');
+
+// PUT /shift-verification/id=:id/rotation=:rotationId/touch=:touchId/time — corrige las horas de un toque
+// Body: { pass, hourTouch, hourTouchFinish? }. 409 si esa verificación está cerrada; 423 si la tiene otra persona.
+controller.correctTouchTime = async (req, res) => {
+
+    if (!req.session?.userId) return unauthorized(res, 'corregir un toque');
+
+    const body = await touchTimeCorrectionValidate.validate(req.body, OPTIONS);
+    const rotationId = await rotationIdValidate.validate(req.params.rotationId);
+    const touchId = await touchIdValidate.validate(req.params.touchId);
+    const context = await correctionContext(req, res, body.pass, rotationId, touchId);
+    if (!context) return undefined;
+    const { verification, rotation } = context;
+
+    const touch = rotation.touch.id(touchId);
+    const before = touchSpan(touch?.hourTouch ?? '', touch?.hourTouchFinish ?? '');
+    const changes = correctTouchTime(rotation, touchId, { hourTouch: body.hourTouch, hourTouchFinish: body.hourTouchFinish }, req.session.userId);
+    if (changes.length > 0) {
+        const after = touchSpan(body.hourTouch, body.hourTouchFinish);
+        await saveCorrection({
+            action: 'correctTouchTime', verification, rotation, pass: body.pass, userId: req.session.userId, touch: touchId,
+            from: before, to: after,
+            note: `Toque de ${touch?.name || 'gerente'}, ${tableNote(rotation).toLowerCase()}: ${before} → ${after}`,
+        });
+    }
+    return respond(res, 200, verification);
 };
 
 
