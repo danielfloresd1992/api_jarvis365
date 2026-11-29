@@ -212,8 +212,9 @@ export function applySync(rotation, incoming, { userId, now = new Date(), operat
     if (Array.isArray(data.process)) data.process = keepIds(rotation.process, data.process);
     if (Array.isArray(data.touch)) data.touch = keepIds(rotation.touch, data.touch);
 
-    //  El equipo donde nació no cambia: el que ya tenía, o el que llega si no tenía (las de antes del campo)
-    rotation.set({ ...data, operationalDate, status, updatedBy: userId, clientUpdatedAt: clientUpdatedAt ?? now, deviceId: rotation.deviceId || deviceId || null });
+    //  El equipo donde nació: solo al crearla. Después no cambia, y una de antes del campo se queda sin él (antes, el
+    //  primer equipo que la subía se la quedaba, y se apuntaba la de otro)
+    rotation.set({ ...data, operationalDate, status, updatedBy: userId, clientUpdatedAt: clientUpdatedAt ?? now, deviceId: rotation.isNew ? (deviceId || null) : (rotation.deviceId ?? null) });
     if (status === 'closed') rotation.set({ closedAt: now, abandoned });
     return rotation;
 }
@@ -401,9 +402,11 @@ export const REMOVED_METHOD = 'delete';
 // ── LO QUE SE PUEDE CAMBIAR DE UNA ROTACIÓN ───────────────────────────
 // Pedido del usuario (2026-11-29, en Mesas y en Registros; antes, desde el 2026-11-28, una verificada se bloqueaba
 // entera):
-//   · SOLO QUIEN LA CREÓ la cambia (isAuthor), O CUALQUIERA DESDE EL EQUIPO DONDE NACIÓ (sameDevice): con «Cambiar de
-//     usuario», quien entra en el mismo ordenador termina las mesas del anterior. Los demás la ven, pero no la tocan.
-//     403 (AUTHOR_ONLY_MESSAGE). El equipo de quien pide va en la cabecera X-Jarvis-Device (requestDevice).
+//   · CUALQUIERA LA CAMBIA Y LA GUARDA, sea quien sea y desde el equipo que sea. Del 2026-11-29 a mediodía hubo un
+//     candado de autor (y luego de autor o su mismo equipo), y se QUITÓ esa misma tarde por pedido del usuario («quita
+//     todo el bloqueo para editar o guardar»): a los operadores se les deshacían las horas y los toques al subirlos.
+//     Borrar una guardada sí sigue siendo solo de su autor (removalProblem). El equipo donde nació (deviceId) se sigue
+//     apuntando, para saberlo, pero no decide nada.
 //   · En cuanto la verificación de turno la marca —está o no está en el video, en la 1 o en la 2—, ni él: su número de
 //     mesa y su Ocupa (VERIFIED_FIELDS) y cada toque que la verificación marcó quedan FIJOS. 423
 //     (VERIFIED_LOCK_MESSAGE). Lo demás —1ra atención, Desocupa, Limpieza, tickets y toques nuevos— sigue abierto a su
@@ -417,16 +420,11 @@ export const VERIFIED_FIELDS = ['tableNumber', 'hourOccupies'];
 // VERIFIED_LOCK_MESSAGE = «por qué no se puede cambiar lo verificado»: lo que lee el operador
 export const VERIFIED_LOCK_MESSAGE = 'Esta rotación ya se verificó en Client365: la mesa, Ocupa y los toques verificados ya no se cambian';
 
-// AUTHOR_ONLY_MESSAGE = «por qué no se puede cambiar la rotación de otro»
-export const AUTHOR_ONLY_MESSAGE = 'Solo la cambia quien la creó, o cualquiera desde el equipo donde se creó';
-
-// sameDevice = «quien pide está en el equipo donde nació la rotación»: los dos ids, y el mismo
-export const sameDevice = (rotation, device) => Boolean(rotation?.deviceId && device) && String(rotation.deviceId) === String(device);
-
 // DEVICE_HEADER = «la cabecera con el equipo de quien pide» (Jarvis-express365: libs/tickets/deviceId.js)
 export const DEVICE_HEADER = 'x-jarvis-device';
 
-// requestDevice = «el equipo de quien pide», de su cabecera: un texto corto, o null si no viene
+// requestDevice = «el equipo de quien pide», de su cabecera: un texto corto, o null si no viene. Se apunta en la
+// rotación que nace (syncRotation), y nada más.
 export const requestDevice = (headers) => {
     const value = String(headers?.[DEVICE_HEADER] ?? '').trim();
     return value && value.length <= 64 ? value : null;
@@ -448,11 +446,11 @@ export function lockOf(entry) {
 // NO_LOCK = «nada fijo»: la rotación no está en ninguna verificación, o nadie la ha marcado
 export const NO_LOCK = Object.freeze({ verified: false, touches: new Set() });
 
-// editProblem = «por qué no se puede hacer este cambio en una rotación», { status, message }, o null si se puede.
-// Recibe la rotación, quién lo pide y desde qué equipo (requestDevice), lo fijo (lockOf), qué se toca ('rotation' |
-// 'process' | 'touch', con su _id) y, en la rotación misma, qué propiedades.
-export function editProblem({ rotation, userId, device = null, lock = NO_LOCK, kind = 'rotation', targetId = null, fields = [] }) {
-    if (!isAuthor(rotation, userId) && !sameDevice(rotation, device)) return { status: 403, message: AUTHOR_ONLY_MESSAGE };
+// editProblem = «por qué no se puede hacer este cambio en una rotación», { status, message }, o null si se puede: solo
+// lo que la verificación dejó fijo (423). Quién lo pide y desde qué equipo ya no cuenta (ver arriba).
+// Recibe lo fijo (lockOf), qué se toca ('rotation' | 'process' | 'touch', con su _id) y, en la rotación misma, qué
+// propiedades.
+export function editProblem({ lock = NO_LOCK, kind = 'rotation', targetId = null, fields = [] }) {
     if (kind === 'rotation' && lock.verified && fields.some(field => VERIFIED_FIELDS.includes(field))) return { status: 423, message: VERIFIED_LOCK_MESSAGE };
     if (kind === 'touch' && targetId && lock.touches.has(String(targetId))) return { status: 423, message: VERIFIED_LOCK_MESSAGE };
     return null;
@@ -519,7 +517,7 @@ export function verifiedEntryOf(verification, rotationId) {
 
 
 // isAuthor = «quien pide es quien creó la rotación» (createdBy, poblado o no). Solo él la puede borrar (pedido del
-// usuario, 2026-11-28) y, desde el 2026-11-29, cambiar (editProblem).
+// usuario, 2026-11-28).
 export function isAuthor(rotation, userId) {
     const author = rotation?.createdBy?._id ?? rotation?.createdBy;
     return Boolean(author && userId) && String(author) === String(userId);

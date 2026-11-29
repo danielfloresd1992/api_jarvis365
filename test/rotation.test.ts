@@ -970,58 +970,38 @@ test('lockOf: la mesa y Ocupa si la verificación marcó la rotación, y los toq
     assert.equal(ninguna.touches.size, 0);
 });
 
-test('editProblem: solo su autor la cambia; la mesa, Ocupa y los toques marcados, ni él', async () => {
-    const { editProblem, AUTHOR_ONLY_MESSAGE, VERIFIED_LOCK_MESSAGE } = await import('../src/apiServises/rotation/rotation.lib.js');
-    const rotacion = { _id: ID, createdBy: ID };
+test('editProblem: cualquiera la cambia, sea quien sea y desde el equipo que sea; lo verificado, nadie', async () => {
+    const { editProblem, VERIFIED_LOCK_MESSAGE } = await import('../src/apiServises/rotation/rotation.lib.js');
     const fijo = { verified: true, touches: new Set(['t1']) };
 
-    assert.deepEqual(editProblem({ rotation: rotacion, userId: OTRO }), { status: 403, message: AUTHOR_ONLY_MESSAGE });
-    assert.equal(editProblem({ rotation: { ...rotacion, createdBy: { _id: ID, name: 'Ana' } }, userId: ID }), null, 'con createdBy poblado también');
-    assert.equal(editProblem({ rotation: { ...rotacion, createdBy: null }, userId: ID }).status, 403, 'sin autor no la cambia nadie');
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, fields: ['tableNumber', 'hourOccupies'] }), null, 'sin verificar, su autor lo cambia todo');
-
-    assert.deepEqual(editProblem({ rotation: rotacion, userId: ID, lock: fijo, fields: ['tableNumber'] }), { status: 423, message: VERIFIED_LOCK_MESSAGE });
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, fields: ['hourOccupies'] }).status, 423);
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, fields: ['hourFirstAttention', 'breakUp', 'tableCleaning'] }), null, 'lo demás de la mesa, sí');
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, kind: 'touch', targetId: 't1', fields: ['hourTouch'] }).status, 423);
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, kind: 'touch', targetId: 't2', fields: ['hourTouch'] }), null, 'un toque sin marcar, sí');
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, lock: fijo, kind: 'process', targetId: 'p1', fields: ['dishType'] }), null, 'los tickets no los fija');
-    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, lock: fijo, kind: 'process', targetId: 'p1' }).status, 403, 'pero siguen siendo de su autor');
+    assert.equal(editProblem({ fields: ['tableNumber', 'hourOccupies', 'breakUp'] }), null, 'sin verificar, todo');
+    assert.deepEqual(editProblem({ lock: fijo, fields: ['tableNumber'] }), { status: 423, message: VERIFIED_LOCK_MESSAGE });
+    assert.equal(editProblem({ lock: fijo, fields: ['hourOccupies'] }).status, 423);
+    assert.equal(editProblem({ lock: fijo, fields: ['hourFirstAttention', 'breakUp', 'tableCleaning'] }), null, 'lo demás de la mesa, sí');
+    assert.equal(editProblem({ lock: fijo, kind: 'touch', targetId: 't1', fields: ['hourTouch'] }).status, 423);
+    assert.equal(editProblem({ lock: fijo, kind: 'touch', targetId: 't2', fields: ['hourTouch'] }), null, 'un toque sin marcar, sí');
+    assert.equal(editProblem({ lock: fijo, kind: 'process', targetId: 'p1', fields: ['dishType'] }), null, 'los tickets no los fija');
     assert.match(VERIFIED_LOCK_MESSAGE, /ya se verificó/);
 });
 
-test('editProblem: cualquiera desde el equipo donde nació la cambia (Cambiar de usuario); desde otro, no', async () => {
-    const { editProblem, sameDevice, requestDevice, DEVICE_HEADER } = await import('../src/apiServises/rotation/rotation.lib.js');
-    const rotacion = { _id: ID, createdBy: ID, deviceId: 'pc-caja' };
-    const fijo = { verified: true, touches: new Set() };
-
-    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, device: 'pc-caja' }), null, 'otro usuario en el mismo equipo: sí');
-    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, device: 'pc-sala' }).status, 403, 'otro usuario en otro equipo: no');
-    assert.equal(editProblem({ rotation: rotacion, userId: OTRO }).status, 403, 'sin decir el equipo: no');
-    assert.equal(editProblem({ rotation: { ...rotacion, deviceId: null }, userId: OTRO, device: 'pc-caja' }).status, 403, 'sin equipo apuntado: solo su autor');
-    assert.equal(editProblem({ rotation: rotacion, userId: ID, device: 'pc-sala' }), null, 'su autor, desde cualquier equipo');
-    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, device: 'pc-caja', lock: fijo, fields: ['tableNumber'] }).status, 423, 'lo verificado sigue fijo para todos');
-
-    assert.equal(sameDevice(rotacion, 'pc-caja'), true);
-    assert.equal(sameDevice({ deviceId: null }, null), false);
+test('el equipo donde nació: se apunta al crearla y no cambia; una de antes del campo se queda sin él', async () => {
+    const { requestDevice, DEVICE_HEADER } = await import('../src/apiServises/rotation/rotation.lib.js');
     assert.equal(requestDevice({ [DEVICE_HEADER]: '  pc-caja ' }), 'pc-caja');
     assert.equal(requestDevice({}), null);
     assert.equal(requestDevice({ [DEVICE_HEADER]: 'x'.repeat(65) }), null, 'uno de más de 64 no vale');
-});
 
-test('applySync: el equipo donde nació no cambia; una de antes del campo se queda con el primero que la sube', async () => {
     const valida = await syncValidate.validate({ ...ROTACION, deviceId: 'pc-caja', status: 'open' }, OPC);
-    assert.equal(valida.deviceId, 'pc-caja');
     const nueva = new RotationModel({ establishment: ID, clientId: valida.clientId, createdBy: ID });
     applySync(nueva, valida, { userId: ID, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
-    assert.equal(nueva.deviceId, 'pc-caja');
-    applySync(nueva, { ...valida, deviceId: 'pc-sala' }, { userId: OTRO, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
-    assert.equal(nueva.deviceId, 'pc-caja', 'subirla desde otro equipo no se la lleva');
+    assert.equal(nueva.deviceId, 'pc-caja', 'al crearla');
 
-    const vieja = new RotationModel({ establishment: ID, clientId: 'vieja', createdBy: ID });
-    assert.equal(vieja.deviceId, null);
+    const guardada = RotationModel.hydrate({ _id: '507f1f77bcf86cd799439031', establishment: ID, clientId: 'x', createdBy: ID, deviceId: 'pc-caja', touch: [], process: [], changes: [] });
+    applySync(guardada, { ...valida, clientId: 'x', deviceId: 'pc-sala' }, { userId: OTRO, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
+    assert.equal(guardada.deviceId, 'pc-caja', 'subirla desde otro equipo no se la lleva');
+
+    const vieja = RotationModel.hydrate({ _id: '507f1f77bcf86cd799439032', establishment: ID, clientId: 'vieja', createdBy: ID, touch: [], process: [], changes: [] });
     applySync(vieja, { ...valida, clientId: 'vieja', deviceId: 'pc-sala' }, { userId: ID, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
-    assert.equal(vieja.deviceId, 'pc-sala');
+    assert.equal(vieja.deviceId ?? null, null, 'una de antes del campo no se la queda nadie');
 });
 
 

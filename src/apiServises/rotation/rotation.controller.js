@@ -24,8 +24,8 @@ const lockFor = async (rotation) => {
     return lockOf(entryOf(verification, rotation._id));
 };
 
-// refuse = «no se hace el cambio» (editProblem: 403 si no es su autor, 423 si es lo verificado), con el porqué y la
-// rotación como está: Jarvis la vuelve a poner en pantalla
+// refuse = «no se hace el cambio» (editProblem: 423, lo verificado), con el porqué y la rotación como está: Jarvis la
+// vuelve a poner en pantalla
 const refuse = async (res, problem, rotation) => {
     await rotation.populate(PEOPLE);
     return res.status(problem.status).json({ status: problem.status, error: problem.status === 403 ? 'Forbidden' : 'Locked', message: problem.message, rotation });
@@ -173,9 +173,9 @@ controller.getRotationSummary = async (req, res) => {
 // Quien sube queda como el último que la cambió (updatedBy); quien la creó, como su autor (createdBy). Los dos salen
 // de la sesión, nunca del body. Avisa en vivo a los demás equipos del local (emitRotationSync) y, si la cierra,
 // también a Registros ('<local>-post', como el POST).
-// Una que ya existe solo la cambia SU AUTOR: otro recibe 403 con la del servidor (editProblem). Y lo que la verificación
-// dejó fijo —la mesa, Ocupa y los toques que marcó— no se pisa (holdVerified): se responde `held: true` y Mesas pone la
-// del servidor.
+// La sube cualquiera, sea quien sea y desde el equipo que sea. Lo que la verificación dejó fijo —la mesa, Ocupa y los
+// toques que marcó— no se pisa (holdVerified): se responde `held: true` y Mesas pone la del servidor. Una nueva apunta
+// el equipo donde nació (deviceId, de la cabecera X-Jarvis-Device si el cuerpo no lo trae).
 controller.syncRotation = async (req, res) => {
 
     if (!req.session?.userId) {
@@ -193,7 +193,7 @@ controller.syncRotation = async (req, res) => {
     //  409, que Mesas lee como «ya está guardada».
     if (outcome === 'create') {
         const created = new RotationModel({ establishment, clientId, createdBy: req.session.userId });
-        applySync(created, incoming, syncContext(incoming, req.session.userId));
+        applySync(created, { ...incoming, deviceId: incoming.deviceId ?? requestDevice(req.headers) }, syncContext(incoming, req.session.userId));
         try {
             await created.save();
             emitRotationSync('upsert', { establishment, clientId, rotationId: created._id });
@@ -220,12 +220,6 @@ controller.syncRotation = async (req, res) => {
     }
 
     const rotation = existing;
-    //  Una de antes de existir el equipo se queda con el de quien la sube (applySync hace lo mismo al guardarla)
-    const device = requestDevice(req.headers) ?? incoming.deviceId;
-    if (!rotation.deviceId && device) rotation.deviceId = device;
-    const problem = editProblem({ rotation, userId: req.session.userId, device });
-    if (problem) return refuse(res, problem, rotation);
-
     const { incoming: kept, held } = holdVerified(rotation, incoming, await lockFor(rotation));
     applySync(rotation, kept, syncContext(kept, req.session.userId));
     await rotation.save();
@@ -242,9 +236,8 @@ controller.syncRotation = async (req, res) => {
 
 // DELETE /rotation/client=:clientId?establishment=<id> — quita una rotación ABIERTA
 // La que Mesas eliminó o dejó en blanco sin guardarla. Una que no existe responde 200 con removed: false (un
-// reintento de un borrado que ya se hizo); una guardada no se quita: 409, se corrige desde Registros. Solo la quita
-// su autor (403), y no si la verificación de turno ya marcó algo de ella (423): las dos con la del servidor, para que
-// Mesas la vuelva a poner.
+// reintento de un borrado que ya se hizo); una guardada no se quita: 409, se corrige desde Registros. Tampoco si la
+// verificación de turno ya marcó algo de ella (423, con la del servidor, para que Mesas la vuelva a poner).
 controller.removeOpenRotation = async (req, res) => {
 
     if (!req.session?.userId) {
@@ -261,8 +254,6 @@ controller.removeOpenRotation = async (req, res) => {
         return res.status(409).json({ status: 409, error: 'Conflict', message: 'Esta rotación ya está guardada: se corrige desde Registros', clientId });
     }
 
-    const problem = editProblem({ rotation: existing, userId: req.session.userId, device: requestDevice(req.headers) });
-    if (problem) return refuse(res, problem, existing);
     const lock = await lockFor(existing);
     if (lock.verified || lock.touches.size > 0) {
         return refuse(res, { status: 423, message: 'Esta rotación ya se verificó en Client365: no se puede quitar de Mesas, se guarda con el disquete' }, existing);
@@ -282,7 +273,7 @@ controller.removeOpenRotation = async (req, res) => {
 // (rotation.lib.js): aplica el body y anota en `changes` cada propiedad que de
 // verdad cambie, con quién, cuándo, y el valor de antes y el nuevo. Responde con
 // la rotación entera, con los mismos nombres que el GET (PEOPLE).
-// Solo su autor (403), y no lo que la verificación dejó fijo: la mesa, Ocupa y los toques que marcó (423).
+// Cualquiera, salvo lo que la verificación dejó fijo: la mesa, Ocupa y los toques que marcó (423).
 controller.editRotation = async (req, res) => {
 
     if (!req.session?.userId) {
@@ -296,7 +287,7 @@ controller.editRotation = async (req, res) => {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe una rotación, un proceso o un toque con ese id' });
     }
     const pointed = targetOf(rotation, id);
-    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers), lock: await lockFor(rotation), kind: pointed?.kind, targetId: id, fields: Object.keys(req.body ?? {}) });
+    const problem = editProblem({ lock: await lockFor(rotation), kind: pointed?.kind, targetId: id, fields: Object.keys(req.body ?? {}) });
     if (problem) return refuse(res, problem, rotation);
 
     const changes = await applyEdit(rotation, id, req.body, req.session.userId);
@@ -318,8 +309,8 @@ controller.editRotation = async (req, res) => {
 // POST /rotation/id=:id/touch — apunta un toque nuevo en una rotación guardada
 // El id es el de la rotación. Body: { ref, name, hourTouch, createdAt? }, como un toque al guardarla.
 // Lo de en medio lo hace addTouchTo (rotation.lib.js), que lo anota en `changes`. Responde 201 con la
-// rotación entera, como el GET, y avisa en vivo como una corrección ('put'). Solo su autor (403); en una verificada
-// también, porque el toque nuevo no lo ha marcado nadie.
+// rotación entera, como el GET, y avisa en vivo como una corrección ('put'). Cualquiera, también en una verificada:
+// el toque nuevo no lo ha marcado nadie.
 controller.addTouch = async (req, res) => {
 
     if (!req.session?.userId) {
@@ -332,9 +323,6 @@ controller.addTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
-    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers) });
-    if (problem) return refuse(res, problem, rotation);
-
     await addTouchTo(rotation, req.body, req.session.userId);
     const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
@@ -350,7 +338,7 @@ controller.addTouch = async (req, res) => {
 // DELETE /rotation/touch/id=:id — quita un toque de una rotación guardada
 // El id es el del TOQUE, no el de la rotación: con el de la rotación no se borra nada. Lo de en medio lo
 // hace removeTouchFrom (rotation.lib.js), que lo anota en `changes`. Responde con la rotación entera, como
-// el GET, y avisa en vivo como una corrección ('put'). Solo su autor (403), y no un toque que la verificación marcó (423).
+// el GET, y avisa en vivo como una corrección ('put'). Cualquiera, salvo un toque que la verificación marcó (423).
 controller.removeTouch = async (req, res) => {
 
     if (!req.session?.userId) {
@@ -363,7 +351,7 @@ controller.removeTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe un toque con ese id' });
     }
-    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers), lock: await lockFor(rotation), kind: 'touch', targetId: id });
+    const problem = editProblem({ lock: await lockFor(rotation), kind: 'touch', targetId: id });
     if (problem) return refuse(res, problem, rotation);
 
     removeTouchFrom(rotation, id, req.session.userId);
@@ -379,8 +367,8 @@ controller.removeTouch = async (req, res) => {
 
 
 // POST /rotation/id=:id/process — añade un ticket a una rotación guardada (la pestaña «Registros» de Jarvis-express365)
-// Solo su autor (pedido del usuario, 2026-11-29; del 2026-11-28 a entonces, cualquiera con sesión), también en una ya
-// verificada: los tickets no los fija la verificación. Body: { ticketNumber, dishType?, orderTaking?, markedReadyOnTablet?,
+// Cualquiera con sesión (pedido del usuario, 2026-11-28; el 2026-11-29 solo su autor unas horas, y se quitó), también
+// en una ya verificada: los tickets no los fija la verificación. Body: { ticketNumber, dishType?, orderTaking?, markedReadyOnTablet?,
 // readyInTheKitchen?, dishDelivery? }; sin número, o en un pedido para llevar, 400. Lo de en medio lo hace addProcessTo
 // (rotation.lib.js), que lo anota en `changes` con quién lo añadió. Responde 201 con la rotación entera, como el GET, y
 // avisa en vivo como una corrección ('put').
@@ -396,9 +384,6 @@ controller.addProcess = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
-    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers) });
-    if (problem) return refuse(res, problem, rotation);
-
     await addProcessTo(rotation, req.body, req.session.userId);
     const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
