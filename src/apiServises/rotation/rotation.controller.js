@@ -1,7 +1,7 @@
 import RotationModel from './rotation.model.js';
 import LocalModel from '../local/local.model.js';
 import { rotationValidate, rotationQueryValidate, rotationTargetValidate, syncValidate, rotationRemoveValidate, rotationSummaryValidate, dayToDate } from './rotation.schema.js';
-import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, entryOf, lockOf, editProblem, holdVerified, PEOPLE } from './rotation.lib.js';
+import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, entryOf, lockOf, editProblem, holdVerified, requestDevice, PEOPLE } from './rotation.lib.js';
 import { emitRotation, emitRotationSync, emitRotationRemoved, notifyOpen } from './rotation.socket.js';
 import ShiftVerificationModel from '../shiftVerification/shiftVerification.model.js';
 import { operationalDateOf } from '../dvrFailure/dvrFailure.lib.js';
@@ -220,7 +220,10 @@ controller.syncRotation = async (req, res) => {
     }
 
     const rotation = existing;
-    const problem = editProblem({ rotation, userId: req.session.userId });
+    //  Una de antes de existir el equipo se queda con el de quien la sube (applySync hace lo mismo al guardarla)
+    const device = requestDevice(req.headers) ?? incoming.deviceId;
+    if (!rotation.deviceId && device) rotation.deviceId = device;
+    const problem = editProblem({ rotation, userId: req.session.userId, device });
     if (problem) return refuse(res, problem, rotation);
 
     const { incoming: kept, held } = holdVerified(rotation, incoming, await lockFor(rotation));
@@ -258,7 +261,7 @@ controller.removeOpenRotation = async (req, res) => {
         return res.status(409).json({ status: 409, error: 'Conflict', message: 'Esta rotación ya está guardada: se corrige desde Registros', clientId });
     }
 
-    const problem = editProblem({ rotation: existing, userId: req.session.userId });
+    const problem = editProblem({ rotation: existing, userId: req.session.userId, device: requestDevice(req.headers) });
     if (problem) return refuse(res, problem, existing);
     const lock = await lockFor(existing);
     if (lock.verified || lock.touches.size > 0) {
@@ -293,7 +296,7 @@ controller.editRotation = async (req, res) => {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe una rotación, un proceso o un toque con ese id' });
     }
     const pointed = targetOf(rotation, id);
-    const problem = editProblem({ rotation, userId: req.session.userId, lock: await lockFor(rotation), kind: pointed?.kind, targetId: id, fields: Object.keys(req.body ?? {}) });
+    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers), lock: await lockFor(rotation), kind: pointed?.kind, targetId: id, fields: Object.keys(req.body ?? {}) });
     if (problem) return refuse(res, problem, rotation);
 
     const changes = await applyEdit(rotation, id, req.body, req.session.userId);
@@ -329,7 +332,7 @@ controller.addTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
-    const problem = editProblem({ rotation, userId: req.session.userId });
+    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers) });
     if (problem) return refuse(res, problem, rotation);
 
     await addTouchTo(rotation, req.body, req.session.userId);
@@ -360,7 +363,7 @@ controller.removeTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe un toque con ese id' });
     }
-    const problem = editProblem({ rotation, userId: req.session.userId, lock: await lockFor(rotation), kind: 'touch', targetId: id });
+    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers), lock: await lockFor(rotation), kind: 'touch', targetId: id });
     if (problem) return refuse(res, problem, rotation);
 
     removeTouchFrom(rotation, id, req.session.userId);
@@ -393,7 +396,7 @@ controller.addProcess = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
-    const problem = editProblem({ rotation, userId: req.session.userId });
+    const problem = editProblem({ rotation, userId: req.session.userId, device: requestDevice(req.headers) });
     if (problem) return refuse(res, problem, rotation);
 
     await addProcessTo(rotation, req.body, req.session.userId);

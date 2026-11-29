@@ -123,6 +123,12 @@ const Rotation = new Schema({
     // vez de duplicarla.
     clientId: { type: String, required: true, immutable: true },
 
+    // El EQUIPO donde nació (pedido del usuario, 2026-11-29): un id propio de cada ordenador con Jarvis-express365,
+    // que se guarda en ese ordenador. Con «Cambiar de usuario», quien entra en ese mismo equipo sigue pudiendo cambiar
+    // y terminar las rotaciones del anterior (editProblem). Una vez puesto no cambia (applySync). null en las de antes
+    // de existir el campo: el primer equipo que la sube se queda con ella.
+    deviceId: { type: String, default: null },
+
     // Cuándo empezó la rotación, y el día operativo al que pertenece (08:00 a
     // 07:00 en America/Caracas, ver operationalDateOf en dvrFailure.lib.ts). La
     // consulta por fechas filtra por el día operativo: una mesa de las 02:00 es

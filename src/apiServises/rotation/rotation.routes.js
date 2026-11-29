@@ -73,9 +73,9 @@ const routerRotation = express.Router();
 // borrado, con '<nombre del local>-delete' y solo el _id.
 // Los de Mesas (PUT y DELETE /rotation/client=) avisan con 'rotation-sync:<_id del local>'.
 //
-// SOLO SU AUTOR LA CAMBIA, Y LO VERIFICADO QUEDA FIJO (pedido del usuario, 2026-11-29): PUT /rotation/id=, añadir o
-// quitar un toque, añadir un ticket, y en Mesas subirla o quitarla, responden 403 a quien no la creó
-// (AUTHOR_ONLY_MESSAGE). En cuanto la verificación de turno la marca (en la 1 o en la 2), su mesa, su Ocupa y los
+// SOLO SU AUTOR LA CAMBIA, O CUALQUIERA DESDE SU EQUIPO, Y LO VERIFICADO QUEDA FIJO (pedido del usuario, 2026-11-29):
+// PUT /rotation/id=, añadir o quitar un toque, añadir un ticket, y en Mesas subirla o quitarla, responden 403 a quien
+// no la creó ni pide desde el equipo donde nació (la cabecera X-Jarvis-Device; AUTHOR_ONLY_MESSAGE). En cuanto la verificación de turno la marca (en la 1 o en la 2), su mesa, su Ocupa y los
 // toques que marcó no se cambian: 423 (VERIFIED_LOCK_MESSAGE); la subida de Mesas los deja como estaban y responde
 // `held: true`. Las dos respuestas traen la rotación como está. Lo que cambia la propia verificación —corregir o
 // recuperar— entra por /shift-verification.

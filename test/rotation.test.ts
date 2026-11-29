@@ -990,6 +990,41 @@ test('editProblem: solo su autor la cambia; la mesa, Ocupa y los toques marcados
     assert.match(VERIFIED_LOCK_MESSAGE, /ya se verificó/);
 });
 
+test('editProblem: cualquiera desde el equipo donde nació la cambia (Cambiar de usuario); desde otro, no', async () => {
+    const { editProblem, sameDevice, requestDevice, DEVICE_HEADER } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const rotacion = { _id: ID, createdBy: ID, deviceId: 'pc-caja' };
+    const fijo = { verified: true, touches: new Set() };
+
+    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, device: 'pc-caja' }), null, 'otro usuario en el mismo equipo: sí');
+    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, device: 'pc-sala' }).status, 403, 'otro usuario en otro equipo: no');
+    assert.equal(editProblem({ rotation: rotacion, userId: OTRO }).status, 403, 'sin decir el equipo: no');
+    assert.equal(editProblem({ rotation: { ...rotacion, deviceId: null }, userId: OTRO, device: 'pc-caja' }).status, 403, 'sin equipo apuntado: solo su autor');
+    assert.equal(editProblem({ rotation: rotacion, userId: ID, device: 'pc-sala' }), null, 'su autor, desde cualquier equipo');
+    assert.equal(editProblem({ rotation: rotacion, userId: OTRO, device: 'pc-caja', lock: fijo, fields: ['tableNumber'] }).status, 423, 'lo verificado sigue fijo para todos');
+
+    assert.equal(sameDevice(rotacion, 'pc-caja'), true);
+    assert.equal(sameDevice({ deviceId: null }, null), false);
+    assert.equal(requestDevice({ [DEVICE_HEADER]: '  pc-caja ' }), 'pc-caja');
+    assert.equal(requestDevice({}), null);
+    assert.equal(requestDevice({ [DEVICE_HEADER]: 'x'.repeat(65) }), null, 'uno de más de 64 no vale');
+});
+
+test('applySync: el equipo donde nació no cambia; una de antes del campo se queda con el primero que la sube', async () => {
+    const valida = await syncValidate.validate({ ...ROTACION, deviceId: 'pc-caja', status: 'open' }, OPC);
+    assert.equal(valida.deviceId, 'pc-caja');
+    const nueva = new RotationModel({ establishment: ID, clientId: valida.clientId, createdBy: ID });
+    applySync(nueva, valida, { userId: ID, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
+    assert.equal(nueva.deviceId, 'pc-caja');
+    applySync(nueva, { ...valida, deviceId: 'pc-sala' }, { userId: OTRO, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
+    assert.equal(nueva.deviceId, 'pc-caja', 'subirla desde otro equipo no se la lleva');
+
+    const vieja = new RotationModel({ establishment: ID, clientId: 'vieja', createdBy: ID });
+    assert.equal(vieja.deviceId, null);
+    applySync(vieja, { ...valida, clientId: 'vieja', deviceId: 'pc-sala' }, { userId: ID, operationalDate: new Date('2026-10-11T00:00:00.000Z') });
+    assert.equal(vieja.deviceId, 'pc-sala');
+});
+
+
 test('holdVerified: lo que sube Mesas no pisa la mesa, Ocupa ni los toques marcados; lo demás entra', async () => {
     const { holdVerified } = await import('../src/apiServises/rotation/rotation.lib.js');
     const rotacion = await guardada();

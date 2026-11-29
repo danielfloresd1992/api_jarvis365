@@ -108,6 +108,9 @@ export const rotationValidate = yup.object({
     // sube —con él se decide si se guarda tarde (abandonedOf)—. Un Jarvis Express de antes no los manda: entonces el
     // servidor los saca de `date` y de su reloj, en Caracas (operationalDaysOf, en rotation.lib.js).
     day:   yup.string().nullable().default(null).test('day', 'El día de la rotación debe ser AAAA-MM-DD y existir', isRealDay),
+
+    // El equipo donde nació (su id en ese ordenador; ver el modelo). Un Jarvis Express de antes no lo manda.
+    deviceId: yup.string().trim().max(64, 'El id del equipo va en 64 caracteres como mucho').nullable().default(null),
     today: yup.string().nullable().default(null).test('day', '«today» debe ser un día AAAA-MM-DD que exista', isRealDay),
 
     tableNumber:   yup.string().trim().required('Falta el número de mesa'),
