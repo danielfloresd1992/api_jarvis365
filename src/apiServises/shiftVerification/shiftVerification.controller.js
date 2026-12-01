@@ -158,10 +158,18 @@ controller.getVerification = async (req, res) => {
 // Quién verificó cada rotación y cada toque, con su foto, de las verificaciones de ese día (las de los dos turnos):
 // { establishment, day, verifications: [marksOf…] }. Mesas lo pide al abrirse y al volver la conexión; luego le
 // llegan por el socket ('verification-marks:<local>').
+// Van también las de CUALQUIER OTRO DÍA que tengan alguna rotación que siga ABIERTA en Mesas (pedido del usuario,
+// 2026-12-01): una que se verificó ayer y luego se «trajo a hoy» sigue verificada —no se puede quitar de Mesas—, y
+// sin sus marcas Mesas no lo sabía: dejaba borrarla, la API lo negaba y volvía a aparecer. Con ellas sale con su
+// candado, y el disquete la guarda aunque le falte Ocupa.
 controller.getMarks = async (req, res) => {
 
     const { establishment, day } = await marksQueryValidate.validate(req.query, OPTIONS);
-    const verifications = await ShiftVerificationModel.find({ establishment, operationalDate: dayToDate(day) })
+    const openIds = await RotationModel.find({ establishment, status: 'open' }).distinct('_id');
+    const verifications = await ShiftVerificationModel.find({
+        establishment,
+        $or: [{ operationalDate: dayToDate(day) }, { 'rotations.rotation': { $in: openIds } }],
+    })
         .select('establishment operationalDate shift rotations').lean();
 
     return res.status(200).json({ establishment, day, verifications: await Promise.all(verifications.map(marksPayload)) });
