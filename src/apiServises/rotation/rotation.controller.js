@@ -1,4 +1,5 @@
 import RotationModel from './rotation.model.js';
+import RotationRemovalModel from './rotationRemoval.model.js';
 import LocalModel from '../local/local.model.js';
 import { rotationValidate, rotationQueryValidate, rotationTargetValidate, syncValidate, rotationRemoveValidate, rotationSummaryValidate, dayToDate } from './rotation.schema.js';
 import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, entryOf, lockOf, editProblem, holdVerified, requestDevice, PEOPLE } from './rotation.lib.js';
@@ -23,6 +24,15 @@ const lockFor = async (rotation) => {
     const verification = await ShiftVerificationModel.findOne({ 'rotations.rotation': rotation._id }).select('rotations').lean();
     return lockOf(entryOf(verification, rotation._id));
 };
+
+// REMOVED_MESSAGE = «por qué no se sube ni se guarda una rotación eliminada» (410), dicho al operador del otro equipo
+const REMOVED_MESSAGE = 'Esta rotación se eliminó de Mesas: ya no se sube ni se guarda';
+
+// removedRotation = «esa rotación se eliminó de Mesas» (rotationremovals): no se vuelve a crear
+const wasRemoved = (establishment, clientId) => RotationRemovalModel.exists({ establishment, clientId });
+
+// gone = «no se crea: se eliminó» (410). Jarvis-express365 la quita entonces también de su pantalla
+const gone = (res, clientId) => res.status(410).json({ status: 410, error: 'Gone', message: REMOVED_MESSAGE, clientId, removed: true });
 
 // refuse = «no se hace el cambio» (editProblem: 423, lo verificado), con el porqué y la rotación como está: Jarvis la
 // vuelve a poner en pantalla
@@ -71,6 +81,11 @@ controller.setRotation = async (req, res) => {
         emitRotationSync('upsert', { establishment: rotationValidated.establishment, clientId: rotationValidated.clientId, rotationId: open._id });
         emitRotation('post', open);
         return res.status(201).json(open);
+    }
+
+    //  Una que se eliminó de Mesas no se guarda desde otro equipo: no vuelve (rotationRemoval.model.js)
+    if (rotationValidated.clientId && await wasRemoved(rotationValidated.establishment, rotationValidated.clientId)) {
+        return gone(res, rotationValidated.clientId);
     }
 
     //  Su día operativo es el que vio el equipo, y 'abandoned' dice si se guarda después de él (syncContext). Los
@@ -191,6 +206,9 @@ controller.syncRotation = async (req, res) => {
     //  Dos subidas de una rotación NUEVA a la vez (dos equipos, o un reintento que se cruza con la primera): la
     //  segunda choca con el índice único (11000). Se relee la que ganó y se decide otra vez; sin esto saldría un
     //  409, que Mesas lee como «ya está guardada».
+    //  Una que se eliminó de Mesas no se vuelve a crear: la sube otro equipo que todavía la tenía (rotationRemoval.model.js)
+    if (outcome === 'create' && await wasRemoved(establishment, clientId)) return gone(res, clientId);
+
     if (outcome === 'create') {
         const created = new RotationModel({ establishment, clientId, createdBy: req.session.userId });
         applySync(created, { ...incoming, deviceId: incoming.deviceId ?? requestDevice(req.headers) }, syncContext(incoming, req.session.userId));
@@ -238,6 +256,7 @@ controller.syncRotation = async (req, res) => {
 // La que Mesas eliminó o dejó en blanco sin guardarla. Una que no existe responde 200 con removed: false (un
 // reintento de un borrado que ya se hizo); una guardada no se quita: 409, se corrige desde Registros. Tampoco si la
 // verificación de turno ya marcó algo de ella (423, con la del servidor, para que Mesas la vuelva a poner).
+// La eliminada queda apuntada (rotationremovals): si otro equipo la vuelve a subir, la API ya no la crea (410).
 controller.removeOpenRotation = async (req, res) => {
 
     if (!req.session?.userId) {
@@ -247,8 +266,19 @@ controller.removeOpenRotation = async (req, res) => {
     const { establishment } = await rotationRemoveValidate.validate(req.query, OPTIONS);
     const clientId = String(req.params.clientId);
 
+    // remember = «apuntarla como eliminada», una sola vez por rotación (la primera vez manda)
+    const remember = (tableNumber = '') => RotationRemovalModel.updateOne(
+        { establishment, clientId },
+        { $setOnInsert: { tableNumber, removedBy: req.session.userId, removedAt: new Date() } },
+        { upsert: true },
+    );
+
+    //  Una que no está se apunta igual: pudo no llegar nunca al servidor, y otro equipo subirla después
     const existing = await RotationModel.findOne({ establishment, clientId });
-    if (!existing) return res.status(200).json({ removed: false, clientId });
+    if (!existing) {
+        await remember();
+        return res.status(200).json({ removed: false, clientId });
+    }
 
     if (existing.status !== 'open') {
         return res.status(409).json({ status: 409, error: 'Conflict', message: 'Esta rotación ya está guardada: se corrige desde Registros', clientId });
@@ -259,6 +289,9 @@ controller.removeOpenRotation = async (req, res) => {
         return refuse(res, { status: 423, message: 'Esta rotación ya se verificó en Client365: no se puede quitar de Mesas, se guarda con el disquete' }, existing);
     }
 
+    //  Primero se apunta y después se borra: si el borrado fallara, lo apuntado no hace daño (la rotación seguiría y
+    //  se vería); al revés, entre las dos cosas otro equipo podría volver a crearla
+    await remember(existing.tableNumber ?? '');
     await existing.deleteOne();
     emitRotationSync('remove', { establishment, clientId });
 
