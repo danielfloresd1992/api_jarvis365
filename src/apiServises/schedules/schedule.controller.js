@@ -2,7 +2,7 @@ const controller = {};
 import colors from 'colors';
 import scheduleLayer from './schedule.layer.js';
 import Schedules from './schedule.model.js';
-import { validateRanges, getActiveMonitoringNow, pickSchedule, getServerNow } from './schedule.logic.js';
+import { validateRanges, validateShiftChanges, getActiveMonitoringNow, pickSchedule, getServerNow } from './schedule.logic.js';
 import { IsDaylightSavingTimeBoolean } from '../time/time.model.js';
 
 
@@ -122,6 +122,12 @@ controller.putDate = async ( req, res ) => {
         }
         if(req.body.dayMonitoringWinter !== undefined){
             const check = validateRanges(req.body.dayMonitoringWinter);
+            if(!check.ok) return res.status(400).json({ error: check.error });
+        }
+        // Y los cambios de turno de cada horario, si vienen
+        for (const field of ['shiftChange', 'shiftChangeWinter']) {
+            if(req.body[field] === undefined) continue;
+            const check = validateShiftChanges(req.body[field]);
             if(!check.ok) return res.status(400).json({ error: check.error });
         }
 

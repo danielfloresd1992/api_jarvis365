@@ -61,6 +61,28 @@ const MonitoringRange = new Schema({
 }, { _id: false });
 
 
+/**
+ * Cambio de turno de un día (ShiftChange), para los locales con dos reportes al
+ * día (DocumentConfig.numberOfReports 'dual-diary'): el diurno va del inicio del
+ * monitoreo analítico del día hasta `at`, y el nocturno, de `at` al cierre. Como
+ * en los rangos, una hora menor que el inicio del monitoreo cae pasada la
+ * medianoche. Solo se guarda y se muestra en el horario: hoy no lo lee nadie más.
+ */
+const ShiftChange = new Schema({
+    // Día de la semana (0=Dom … 6=Sáb), igual que en MonitoringRange
+    dayMonitoring: {
+        type: Number,
+        required: true
+    },
+
+    // "HH:mm" en la misma hora que los rangos
+    at: {
+        type: String,
+        required: true
+    }
+}, { _id: false });
+
+
 const Schedules = new Schema({
     idLocal: {
         type: String,
@@ -88,9 +110,20 @@ const Schedules = new Schema({
     dayMonitoringWinter: {
         type: [MonitoringRange],
         default: []
+    },
+
+    // Cambio de turno por día, uno para cada horario (normal e invierno)
+    shiftChange: {
+        type: [ShiftChange],
+        default: []
+    },
+
+    shiftChangeWinter: {
+        type: [ShiftChange],
+        default: []
     }
 });
 
 
-export { MonitoringRange };
+export { MonitoringRange, ShiftChange };
 export default model('Schedules', Schedules);

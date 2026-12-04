@@ -167,6 +167,32 @@ function validateRanges(ranges) {
     return { ok: true };
 }
 
+/**
+ * Valida los cambios de turno (ShiftChange) antes de persistir: día 0..6, hora
+ * HH:mm y como mucho uno por día. Que la hora caiga dentro del monitoreo no se
+ * exige: el editor lo avisa, y un rango editado después puede dejarla fuera.
+ * @returns { ok: true } | { ok: false, error: string }
+ */
+function validateShiftChanges(changes) {
+    if (!Array.isArray(changes)) return { ok: false, error: 'Los cambios de turno deben ser una lista.' };
+
+    const days = new Set();
+    for (const [i, c] of changes.entries()) {
+        const day = Number(c?.dayMonitoring);
+        if (!Number.isInteger(day) || day < 0 || day > 6) {
+            return { ok: false, error: `Cambio de turno ${i}: día inválido (debe ser 0..6).` };
+        }
+        if (toMinutes(c?.at) === null) {
+            return { ok: false, error: `Cambio de turno ${i}: hora inválida (formato HH:mm).` };
+        }
+        if (days.has(day)) {
+            return { ok: false, error: `Cambio de turno ${i}: ${DAY_LABELS[day]} tiene más de uno.` };
+        }
+        days.add(day);
+    }
+    return { ok: true };
+}
+
 export {
     DAY_LABELS,
     VALID_TYPES,
@@ -178,4 +204,5 @@ export {
     getServerNow,
     getActiveMonitoringNow,
     validateRanges,
+    validateShiftChanges,
 };
