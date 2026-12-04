@@ -714,15 +714,22 @@ routerDocument.post(`${nameApi}/document/config/establishment=:id`, validateSess
         const body = req.body;
         if (!Types.ObjectId.isValid(idDocumentParams)) return res.status(400).json({ status: 400, error: 'Bad request', message: 'Id invalid' });
 
-        const existsDocument = await LocalModel.findById({ _id: idDocumentParams });
+        const existsDocument = await LocalModel.exists({ _id: idDocumentParams });
         if (!existsDocument) return res.status(404).json({ status: 404, error: 'Not found', message: 'Document not found' });
 
+        // La configuración es del local de la URL, venga o no en el cuerpo
+        const datos = { ...body, idEstablesment: idDocumentParams };
 
-        const newDocumentConfig = new documentConfigModel(body);
-        const saveNewDocument = await newDocumentConfig.save();
+        // Un local tiene una sola configuración (el GET la busca por idEstablesment).
+        // Si ya hay una sin enlazar —la de un intento anterior—, se reusa en vez de duplicarla.
+        const previa = await documentConfigModel.findOne({ idEstablesment: idDocumentParams }).sort({ _id: -1 });
+        const saveNewDocument = previa
+            ? await documentConfigModel.findByIdAndUpdate(previa._id, datos, { new: true })
+            : await new documentConfigModel(datos).save();
 
-        existsDocument.config_report = newDocumentConfig._id;
-        existsDocument.save();
+        // updateOne y no save(): save() valida el local entero, y hay locales con
+        // typeMonitoring viejos ('completo', 'perimetral') que el enum ya no admite.
+        await LocalModel.updateOne({ _id: idDocumentParams }, { $set: { config_report: saveNewDocument._id } });
 
         return res.status(200).json({ status: 200, data: saveNewDocument });
 
