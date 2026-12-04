@@ -115,6 +115,7 @@ import { routerPublisher } from './services/publisher/publisher.routes.js'
 import { routerFranchise } from './apiServises/franchise/franchise.routes.js';
 import { routerLocal } from './apiServises/local/local.routes.js';
 import { routerRotation } from './apiServises/rotation/rotation.routes.js';
+import { routerRotationAnalytics } from './apiServises/rotationAnalytics/rotationAnalytics.routes.js';
 import { routerShiftVerification } from './apiServises/shiftVerification/shiftVerification.routes.js';
 import { routerVerificationSession } from './apiServises/verificationSession/verificationSession.routes.js';
 import { routerManager } from './apiServises/manager/manager.routes.js';
@@ -177,6 +178,7 @@ app
     .use(routerFranchise)
     .use(routerLocal)
     .use(routerRotation)
+    .use(routerRotationAnalytics)
     .use(routerShiftVerification)
     .use(routerVerificationSession)
     .use(routerCorte)
