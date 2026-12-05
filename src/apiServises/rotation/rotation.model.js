@@ -72,6 +72,9 @@ const Process = new Schema({
 // `hourTouchFinish` es cuándo terminó el toque: Jarvis-express365 la pone al apuntarlo, de 5 segundos a un minuto
 // después de `hourTouch`, al azar (libs/date_time/touchFinish.js). '' en los toques de antes de existir el campo.
 // Como el proceso, lleva su propio _id para poder corregirlo una vez guardado.
+// `shift` es su turno, 'day' o 'night', y lo pone SIEMPRE el servidor (pedido del usuario, 2026-12-05: para segmentar
+// los toques entre diurno y nocturno): sale de su propia hora (hourTouch) con el horario del local, como el de la
+// rotación sale de su Ocupa (decideShifts, en rotationShift.service.js). null en los de antes de existir el campo.
 const Touch = new Schema({
     ref:             { type: Schema.Types.ObjectId, ref: 'Manager', default: null },
     name:            { type: String, default: '' },
@@ -80,6 +83,7 @@ const Touch = new Schema({
     createdAt:       { type: Date, default: null },
     recovered:       { type: Boolean, default: false },
     clientId:        { type: String, default: '' },   // su id en Jarvis-express365 (UUIDv4), para rehacerlo en Mesas
+    shift:           { type: String, enum: [...SHIFTS, null], default: null },   // su turno: lo decide el servidor
 });
 
 

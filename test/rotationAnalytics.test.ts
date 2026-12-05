@@ -389,3 +389,20 @@ test('la validación de una consulta: piezas cerradas y sus valores por defecto'
     await assert.rejects(customQueryValidate.validate({ metric: '$where', groupBy: 'hour' }, OPC), /medida/);
     await assert.rejects(customQueryValidate.validate({ metric: 'rotations', groupBy: 'hour', hourTo: '24' }, OPC), /0 a 23/);
 });
+
+
+test('los toques por turno: cada toque con el suyo (lo pone el servidor por su hora); sin él, el de su rotación', () => {
+    const query = createQuery({ metric: 'touches', groupBy: 'shift' }, { from: '2026-11-30', to: '2026-11-30' });
+    //  Una mesa diurna con un toque de antes del corte, uno de después y uno de antes de existir el campo
+    query.add(rotation({ shift: 'day', touch: [{ name: 'G1', hourTouch: '16:55:00', shift: 'day' }, { name: 'A2', hourTouch: '17:10:00', shift: 'night' }, { name: 'G1', hourTouch: '16:40:00' }] }));
+    query.add(rotation({ shift: 'night', hourOccupies: '19:00:00', touch: [{ name: 'G1', hourTouch: '19:05:00', shift: 'night' }] }));
+    const result = query.result();
+    const byKey = Object.fromEntries(result.rows.map((row: { key: string; value: number }) => [row.key, row.value]));
+    assert.equal(byKey.day, 2, 'el de las 16:55 y el viejo, que toma el de su mesa');
+    assert.equal(byKey.night, 2, 'el de las 17:10 cuenta de noche aunque su mesa sea diurna');
+
+    //  Las rotaciones por turno siguen con el de la rotación
+    const rotations = createQuery({ metric: 'rotations', groupBy: 'shift' }, { from: '2026-11-30', to: '2026-11-30' });
+    rotations.add(rotation({ shift: 'day', touch: [{ name: 'A2', hourTouch: '17:10:00', shift: 'night' }] }));
+    assert.deepEqual(rotations.result().rows.map((row: { key: string }) => row.key), ['day']);
+});

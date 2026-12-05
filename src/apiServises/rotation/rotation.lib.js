@@ -407,10 +407,11 @@ export const REMOVED_METHOD = 'delete';
 //     todo el bloqueo para editar o guardar»): a los operadores se les deshacían las horas y los toques al subirlos.
 //     Borrar una guardada sí sigue siendo solo de su autor (removalProblem). El equipo donde nació (deviceId) se sigue
 //     apuntando, para saberlo, pero no decide nada.
-//   · En cuanto la verificación de turno la marca —está o no está en el video, en la 1 o en la 2—, ni él: su número de
-//     mesa y su Ocupa (VERIFIED_FIELDS) y cada toque que la verificación marcó quedan FIJOS. 423
-//     (VERIFIED_LOCK_MESSAGE). Lo demás —1ra atención, Desocupa, Limpieza, tickets y toques nuevos— sigue abierto a su
-//     autor: una mesa en vivo se verifica mientras sigue ocupada, y hay que poder terminarla.
+//   · En cuanto la ÚLTIMA verificación de turno que la miró (la 2 si dijo algo; si no, la 1) CONFIRMA que está en el
+//     video, ni él: su número de mesa y su Ocupa (VERIFIED_FIELDS) y cada toque confirmado quedan FIJOS. 423
+//     (VERIFIED_LOCK_MESSAGE). Lo que la última dijo que NO está —no coincide— se puede corregir (pedido del usuario,
+//     2026-12-05; antes, cualquier marca lo fijaba). Lo demás —1ra atención, Desocupa, Limpieza, tickets y toques
+//     nuevos— sigue abierto siempre: una mesa en vivo se verifica mientras sigue ocupada, y hay que poder terminarla.
 // Lo que cambia la propia verificación (corregir la mesa o un toque, recuperar uno del video) entra por su camino
 // (/shift-verification), sin estas reglas: lo hace quien verifica, que no es el autor.
 
@@ -418,7 +419,7 @@ export const REMOVED_METHOD = 'delete';
 export const VERIFIED_FIELDS = ['tableNumber', 'hourOccupies'];
 
 // VERIFIED_LOCK_MESSAGE = «por qué no se puede cambiar lo verificado»: lo que lee el operador
-export const VERIFIED_LOCK_MESSAGE = 'Esta rotación ya se verificó en Client365: la mesa, Ocupa y los toques verificados ya no se cambian';
+export const VERIFIED_LOCK_MESSAGE = 'Esta rotación ya se verificó en Client365: la mesa, Ocupa y los toques que están en el video ya no se cambian';
 
 // DEVICE_HEADER = «la cabecera con el equipo de quien pide» (Jarvis-express365: libs/tickets/deviceId.js)
 export const DEVICE_HEADER = 'x-jarvis-device';
@@ -433,13 +434,18 @@ export const requestDevice = (headers) => {
 // entryOf = «lo que la verificación de turno anotó de esta rotación» (su entrada, marcada o no), o null si no está
 export const entryOf = (verification, rotationId) => verification?.rotations?.find(item => String(item.rotation?._id ?? item.rotation) === String(rotationId)) ?? null;
 
-// lockOf = «lo que la verificación dejó fijo en una rotación»: { verified, touches }. `verified` si marcó la rotación
-// (su mesa y su Ocupa quedan fijas); `touches`, el Set de los _id de los toques que marcó. Recibe su entrada (entryOf).
+// confirmed = «la última verificación que lo miró dice que está en el video»: la 2 si dijo algo; si no, la 1 (como
+// finalCheck en shiftVerification.lib.js). Lo que la última dijo que NO está —no coincide— se puede corregir
+// (pedido del usuario, 2026-12-05; hasta entonces, cualquier marca lo dejaba fijo).
+const confirmed = (item) => (item?.second ?? item?.first)?.status === 'confirmed';
+
+// lockOf = «lo que la verificación dejó fijo en una rotación»: { verified, touches }. `verified` si la última
+// verificación confirmó la rotación (su mesa y su Ocupa quedan fijas); `touches`, el Set de los _id de los toques que
+// confirmó. Recibe su entrada (entryOf). Borrarla es otra regla (removalProblem): con cualquier marca, ya no.
 export function lockOf(entry) {
-    const marked = (item) => Boolean(item?.first || item?.second);
     return {
-        verified: marked(entry),
-        touches: new Set((entry?.touches ?? []).filter(marked).map(touch => String(touch.touch))),
+        verified: confirmed(entry),
+        touches: new Set((entry?.touches ?? []).filter(confirmed).map(touch => String(touch.touch))),
     };
 }
 

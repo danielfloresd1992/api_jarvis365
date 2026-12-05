@@ -95,6 +95,9 @@ export const touchValidate = yup.object({
     createdAt: yup.date().nullable().default(null),
     recovered: yup.boolean().typeError('«recovered» del toque es true o false').default(false),
     clientId:  yup.string().default(''),   //  su id en Jarvis-express365 (UUIDv4), para rehacerlo en Mesas. No se corrige.
+    //  Su turno, como lo calculó Jarvis-express365 por la hora del toque. El que vale es el del servidor (decideShifts):
+    //  este solo sirve para saber si Mesas pensaba otra cosa y tiene que recibir la del servidor (`held`).
+    shift:     yup.string().nullable().oneOf([...SHIFTS, null], `El turno del toque solo puede ser ${SHIFTS.map(shift => `«${shift}»`).join(' o ')}`).default(null),
 });
 
 export const rotationValidate = yup.object({

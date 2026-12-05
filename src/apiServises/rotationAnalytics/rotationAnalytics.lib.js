@@ -954,12 +954,19 @@ export function createQuery(spec, context) {
             case 'hour': { const hour = itemHour(rotation, item); return hour === null ? null : String(hour); }
             case 'establishment': return String(rotation.establishment);
             case 'franchise': return franchiseOf(String(rotation.establishment)) || '—';
-            case 'shift': return rotation.shift === 'day' || rotation.shift === 'night' ? rotation.shift : 'none';
+            case 'shift': return shiftKeyOf(rotation, item);
             case 'table': return `${rotation.establishment}|${String(rotation.tableNumber ?? '').trim()}`;
             case 'dishType': return String(item?.dishType ?? '').trim() || '—';
             case 'manager': return `${rotation.establishment}|${String(item?.name ?? '').trim() || '—'}`;
             default: return null;
         }
+    };
+
+    // shiftKeyOf = «el turno de la unidad»: el del TOQUE si es un toque y ya lo tiene (lo pone el servidor por su propia
+    // hora, pedido del usuario, 2026-12-05), y si no el de su rotación. 'none' sin ninguno.
+    const shiftKeyOf = (rotation, item) => {
+        const shift = unit === 'touch' && (item?.shift === 'day' || item?.shift === 'night') ? item.shift : rotation.shift;
+        return shift === 'day' || shift === 'night' ? shift : 'none';
     };
 
     // itemHour = «la hora de la unidad»: la de la mesa, la de la toma del pedido o la del toque

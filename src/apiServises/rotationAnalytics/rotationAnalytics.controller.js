@@ -40,7 +40,7 @@ const ANALYTICS_FIELDS = [
     'firstAttentionDelay', 'cleaningDelay', 'firstAttentionWarning', 'cleaningWarning',
     'process.dishType', 'process.orderTaking', 'process.markedReadyOnTablet', 'process.readyInTheKitchen', 'process.dishDelivery',
     'process.preparationDelay', 'process.earlyMarkDelay',
-    'touch.name', 'touch.hourTouch',
+    'touch.name', 'touch.hourTouch', 'touch.shift',
 ].join(' ');
 
 // CURSOR_BATCH = «cuántas rotaciones trae el cursor de cada vez»; CURSOR_MAX_MS = «cuánto puede tardar Mongo»

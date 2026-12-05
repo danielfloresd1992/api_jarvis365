@@ -5,6 +5,7 @@ import { rotationValidate, rotationQueryValidate, rotationTargetValidate, syncVa
 import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, entryOf, lockOf, editProblem, holdVerified, requestDevice, PEOPLE } from './rotation.lib.js';
 import { emitRotation, emitRotationSync, emitRotationRemoved, notifyOpen } from './rotation.socket.js';
 import ShiftVerificationModel from '../shiftVerification/shiftVerification.model.js';
+import { decideShifts } from './rotationShift.service.js';
 import { operationalDateOf } from '../dvrFailure/dvrFailure.lib.js';
 import { allowedLocalIds, canSeeLocalId, forbidden } from '../access/access.middleware.js';
 
@@ -42,6 +43,13 @@ const refuse = async (res, problem, rotation) => {
 };
 
 
+// decideShift = «poner en la rotación, y en sus toques, el turno que decide el servidor» (pedido del usuario,
+// 2026-12-05): diurno o nocturno según la hora de Ocupa —y la de cada toque— y el cambio de turno del horario de su
+// local, normal o de invierno (decideShifts, en rotationShift.service.js). Devuelve true si Mesas pensaba otro turno
+// para la rotación o para alguno de sus toques: entonces tiene que recibir la del servidor (`held`).
+const decideShift = decideShifts;
+
+
 // syncContext = «lo que pone el servidor al guardar o subir una rotación de Mesas»: quién, su día operativo y, por si
 // se cierra, la marca de abandonada (abandonedOf). Los días son los que vio el equipo con la hora de Windows (`day` y
 // `today`, pedido del usuario); un Jarvis Express de antes no los manda, y salen de `date` y del reloj del servidor,
@@ -77,6 +85,7 @@ controller.setRotation = async (req, res) => {
     const open = await RotationModel.findOne({ establishment: rotationValidated.establishment, clientId: rotationValidated.clientId, status: 'open' });
     if (open) {
         applySync(open, { ...rotationValidated, status: 'closed', clientUpdatedAt: null }, syncContext(rotationValidated, req.session.userId));
+        await decideShift(open);
         await open.save();
         emitRotationSync('upsert', { establishment: rotationValidated.establishment, clientId: rotationValidated.clientId, rotationId: open._id });
         emitRotation('post', open);
@@ -99,6 +108,7 @@ controller.setRotation = async (req, res) => {
         createdBy: req.session.userId,
         abandoned,
     });
+    await decideShift(rotation);
     await rotation.save();
 
     //  En vivo, a los que tienen abiertos los registros de ese local. Sin await: no retrasa la respuesta.
@@ -212,12 +222,13 @@ controller.syncRotation = async (req, res) => {
     if (outcome === 'create') {
         const created = new RotationModel({ establishment, clientId, createdBy: req.session.userId });
         applySync(created, { ...incoming, deviceId: incoming.deviceId ?? requestDevice(req.headers) }, syncContext(incoming, req.session.userId));
+        const shiftDecided = await decideShift(created);
         try {
             await created.save();
             emitRotationSync('upsert', { establishment, clientId, rotationId: created._id });
             if (created.status === 'closed') emitRotation('post', created);
             await created.populate(PEOPLE);
-            return res.status(201).json({ outcome, rotation: created });
+            return res.status(201).json({ outcome, rotation: created, held: shiftDecided });
         }
         catch (error) {
             if (error?.code !== 11000) throw error;
@@ -240,6 +251,8 @@ controller.syncRotation = async (req, res) => {
     const rotation = existing;
     const { incoming: kept, held } = holdVerified(rotation, incoming, await lockFor(rotation));
     applySync(rotation, kept, syncContext(kept, req.session.userId));
+    //  El turno lo decide el servidor: si Mesas mandó otro, recibe la del servidor (held), como con lo verificado
+    const shiftDecided = await decideShift(rotation);
     await rotation.save();
 
     //  En vivo, sin esperar: a Mesas y a las verificaciones, y a Registros si se acaba de cerrar
@@ -247,7 +260,7 @@ controller.syncRotation = async (req, res) => {
     if (rotation.status === 'closed') emitRotation('post', rotation);
 
     await rotation.populate(PEOPLE);
-    return res.status(200).json({ outcome, rotation, held });
+    return res.status(200).json({ outcome, rotation, held: held || shiftDecided });
 };
 
 
@@ -325,6 +338,9 @@ controller.editRotation = async (req, res) => {
 
     const changes = await applyEdit(rotation, id, req.body, req.session.userId);
 
+    //  Si se corrigió su Ocupa o la hora de un toque, el servidor vuelve a decidir los turnos (decideShift)
+    if (changes.some(change => change.property === 'hourOccupies' || change.property === 'hourTouch')) await decideShift(rotation);
+
     //  Solo se guarda, y solo se avisa en vivo, si algo cambió de verdad. Una abierta avisa a Mesas (notifyOpen).
     if (changes.length > 0) {
         const open = stampServerChange(rotation, req.session.userId);
@@ -357,6 +373,7 @@ controller.addTouch = async (req, res) => {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
     await addTouchTo(rotation, req.body, req.session.userId);
+    await decideShift(rotation);   //  el turno del toque nuevo, por su hora
     const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
     emitRotation('put', rotation);

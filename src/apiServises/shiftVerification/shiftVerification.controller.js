@@ -6,6 +6,7 @@ import VerificationSessionModel from '../verificationSession/verificationSession
 import UserModel from '../user/user.model.js';
 import { dayToDate } from '../rotation/rotation.schema.js';
 import { addTouchTo, applyEdit, correctTouchManager, correctTouchTime, stampServerChange } from '../rotation/rotation.lib.js';
+import { decideShifts } from '../rotation/rotationShift.service.js';
 import { emitRotation, notifyOpen } from '../rotation/rotation.socket.js';
 import { guardDecision, PEOPLE as SESSION_PEOPLE } from '../verificationSession/verificationSession.lib.js';
 import { emitSession, emitVerificationSync } from '../verificationSession/verificationSession.socket.js';
@@ -348,6 +349,7 @@ controller.recoverTouch = async (req, res) => {
     const now = new Date();
     const { pass, ...touch } = body;
     const added = await addTouchTo(rotation, { ...touch, recovered: true, createdAt: now }, req.session.userId);
+    await decideShifts(rotation);   //  el turno del toque recuperado, por su hora (rotationShift.service.js)
     const open = stampServerChange(rotation, req.session.userId, now);
     await rotation.save();
     if (open) notifyOpen(rotation);
@@ -410,6 +412,7 @@ const correctionContext = async (req, res, pass, rotationId, touchId = null) => 
 // abierta, a Mesas) y la línea del historial (action: 'correctTable' | 'correctManager' | 'correctTouchTime')
 const saveCorrection = async ({ action, verification, rotation, pass, userId, touch = null, from, to, note }) => {
     const now = new Date();
+    await decideShifts(rotation);   //  una hora corregida —la de un toque o la Ocupa— puede cambiar su turno
     const open = stampServerChange(rotation, userId, now);
     await rotation.save();
     emitRotation('put', rotation);

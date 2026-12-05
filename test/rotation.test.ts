@@ -970,6 +970,38 @@ test('lockOf: la mesa y Ocupa si la verificación marcó la rotación, y los toq
     assert.equal(ninguna.touches.size, 0);
 });
 
+test('lockOf: lo que la ÚLTIMA verificación dice que no está se puede corregir (pedido del usuario, 2026-12-05)', async () => {
+    const { lockOf, entryOf, editProblem, removalProblem } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const esta = { status: 'confirmed' };
+    const noEsta = { status: 'notFound' };
+    const verificacion = {
+        rotations: [
+            { rotation: 'r1', first: noEsta, second: null, touches: [{ touch: 't1', first: noEsta, second: null }, { touch: 't2', first: esta, second: null }] },
+            { rotation: 'r2', first: esta, second: noEsta, touches: [{ touch: 't3', first: esta, second: noEsta }] },
+            { rotation: 'r3', first: noEsta, second: esta, touches: [{ touch: 't4', first: noEsta, second: esta }] },
+        ],
+    };
+
+    const soloNoEsta = lockOf(entryOf(verificacion, 'r1'));
+    assert.equal(soloNoEsta.verified, false, 'la 1 dijo que no está: su mesa y Ocupa se corrigen');
+    assert.deepEqual([...soloNoEsta.touches], ['t2'], 'el toque que no está se corrige; el que está, no');
+    assert.equal(editProblem({ lock: soloNoEsta, fields: ['tableNumber', 'hourOccupies'] }), null);
+    assert.equal(editProblem({ lock: soloNoEsta, kind: 'touch', targetId: 't1' }), null);
+    assert.equal(editProblem({ lock: soloNoEsta, kind: 'touch', targetId: 't2' }).status, 423);
+
+    const laSegundaNiega = lockOf(entryOf(verificacion, 'r2'));
+    assert.equal(laSegundaNiega.verified, false, 'la 2 manda: dijo que no está, aunque la 1 dijera que sí');
+    assert.equal(laSegundaNiega.touches.size, 0);
+
+    const laSegundaConfirma = lockOf(entryOf(verificacion, 'r3'));
+    assert.equal(laSegundaConfirma.verified, true, 'la 2 manda: dijo que está, aunque la 1 dijera que no');
+    assert.deepEqual([...laSegundaConfirma.touches], ['t4']);
+
+    //  Borrarla sigue sin poderse: la verificación ya la cuenta, diga lo que diga
+    const guardada = { _id: 'r1', status: 'closed', createdBy: 'autor' };
+    assert.equal(removalProblem(guardada, 'autor', verificacion)?.status, 409);
+});
+
 test('editProblem: cualquiera la cambia, sea quien sea y desde el equipo que sea; lo verificado, nadie', async () => {
     const { editProblem, VERIFIED_LOCK_MESSAGE } = await import('../src/apiServises/rotation/rotation.lib.js');
     const fijo = { verified: true, touches: new Set(['t1']) };
@@ -1090,4 +1122,123 @@ test('corregir las horas: un toque que no es de la rotación, o sin inicio, es u
     const rotacion = await guardada();
     assert.throws(() => correctTouchTime(rotacion, '507f1f77bcf86cd799439099', { hourTouch: '12:00:00' }, OTRO), /no es de esta rotación/);
     assert.throws(() => correctTouchTime(rotacion, rotacion.touch[0]._id, { hourTouch: '' }, OTRO), /Falta la hora de inicio/);
+});
+
+
+// ── EL TURNO LO DECIDE EL SERVIDOR, CON EL HORARIO DEL LOCAL (pedido del usuario, 2026-12-05) ──
+
+// HORARIO_DORAL = «el horario de Francisca Doral» como está en la base: el cambio de turno a las 17:00 del servidor (16:45 el
+// lunes) y, en invierno, a las 18:00 (17:45 el lunes)
+const HORARIO_DORAL = {
+    usesUsTimezone: true,
+    shiftChange: [0, 1, 2, 3, 4, 5, 6].map(day => ({ dayMonitoring: day, at: day === 1 ? '16:45' : '17:00' })),
+    shiftChangeWinter: [0, 1, 2, 3, 4, 5, 6].map(day => ({ dayMonitoring: day, at: day === 1 ? '17:45' : '18:00' })),
+};
+
+test('turno: en horario normal, Ocupa desde las 17:00 del servidor es nocturna', async () => {
+    const { shiftOfRotation } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    const viernes = dayToDate('2026-12-04');
+    const turno = (hourOccupies) => shiftOfRotation({ hourOccupies, operationalDate: viernes, schedule: HORARIO_DORAL, winterActive: false });
+    assert.equal(turno('12:30:00'), 'day');
+    assert.equal(turno('16:59:59'), 'day');
+    assert.equal(turno('17:00:00'), 'night');
+    assert.equal(turno('22:10:00'), 'night');
+    assert.equal(turno('00:40:00'), 'night', 'pasada la medianoche sigue siendo la noche de su día operativo');
+});
+
+test('turno: en invierno el servidor corta a las 18:00, que en el local son las 17:00', async () => {
+    const { shiftOfRotation } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    const viernes = dayToDate('2026-12-04');
+    const turno = (hourOccupies) => shiftOfRotation({ hourOccupies, operationalDate: viernes, schedule: HORARIO_DORAL, winterActive: true });
+    assert.equal(turno('16:59:00'), 'day', '17:59 del servidor');
+    assert.equal(turno('17:00:00'), 'night', '18:00 del servidor');
+    assert.equal(turno('17:55:00'), 'night');
+
+    const local = { ...HORARIO_DORAL, usesUsTimezone: false };
+    assert.equal(shiftOfRotation({ hourOccupies: '17:30:00', operationalDate: viernes, schedule: local, winterActive: true }), 'night', 'un local que no es de USA no cambia en invierno');
+});
+
+test('turno: cada día con su cambio de turno (el lunes, 16:45)', async () => {
+    const { shiftOfRotation, weekdayOf } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    assert.equal(weekdayOf('2026-11-30'), 1);
+    assert.equal(weekdayOf(dayToDate('2026-12-06')), 0);
+    const lunes = dayToDate('2026-11-30');
+    assert.equal(shiftOfRotation({ hourOccupies: '16:44:00', operationalDate: lunes, schedule: HORARIO_DORAL }), 'day');
+    assert.equal(shiftOfRotation({ hourOccupies: '16:45:00', operationalDate: lunes, schedule: HORARIO_DORAL }), 'night');
+    assert.equal(shiftOfRotation({ hourOccupies: '16:44:00', operationalDate: lunes, schedule: HORARIO_DORAL, winterActive: true }), 'day', '17:44 del servidor, antes de las 17:45');
+    assert.equal(shiftOfRotation({ hourOccupies: '16:45:00', operationalDate: lunes, schedule: HORARIO_DORAL, winterActive: true }), 'night', '17:45 del servidor');
+});
+
+test('turno: sin Ocupa, sin horario o sin cambio de turno ese día, no decide (null)', async () => {
+    const { shiftOfRotation } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    const viernes = dayToDate('2026-12-04');
+    assert.equal(shiftOfRotation({ hourOccupies: '', operationalDate: viernes, schedule: HORARIO_DORAL }), null, 'un pedido para llevar no lleva Ocupa');
+    assert.equal(shiftOfRotation({ hourOccupies: '18:00:00', operationalDate: viernes, schedule: null }), null);
+    assert.equal(shiftOfRotation({ hourOccupies: '18:00:00', operationalDate: viernes, schedule: { shiftChange: [] } }), null);
+    assert.equal(shiftOfRotation({ hourOccupies: '18:00:00', operationalDate: null, schedule: HORARIO_DORAL }), null);
+    assert.equal(shiftOfRotation({ hourOccupies: '25:00:00', operationalDate: viernes, schedule: HORARIO_DORAL }), null);
+});
+
+
+test('turno de los toques: cada toque por su propia hora, con la misma regla que Ocupa', async () => {
+    const { stampShifts, shiftAtTime } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    const viernes = dayToDate('2026-12-04');
+    assert.equal(shiftAtTime({ time: '17:10:00', operationalDate: viernes, schedule: HORARIO_DORAL }), 'night');
+
+    //  Una mesa sentada a las 16:50 (diurna) con un toque de antes del corte y otro de después
+    const mesa = {
+        operationalDate: viernes, hourOccupies: '16:50:00', shift: null,
+        touch: [{ name: 'G1', hourTouch: '16:55:00' }, { name: 'A2', hourTouch: '17:10:00', shift: 'day' }, { name: 'G1', hourTouch: '00:20:00' }],
+    };
+    const changed = stampShifts(mesa, { schedule: HORARIO_DORAL, winterActive: false });
+    assert.equal(mesa.shift, 'day');
+    assert.deepEqual(mesa.touch.map(touch => touch.shift), ['day', 'night', 'night'], 'el de las 17:10 es nocturno aunque la mesa sea diurna, y el de pasada la medianoche también');
+    assert.deepEqual(changed, { rotation: true, touches: 3, overruled: 1 }, 'el «day» que mandó Mesas en el toque de las 17:10 no cuenta, y Mesas lo tiene que saber');
+
+    //  Sellar otra vez no cambia nada
+    assert.deepEqual(stampShifts(mesa, { schedule: HORARIO_DORAL, winterActive: false }), { rotation: false, touches: 0, overruled: 0 });
+
+    //  En invierno, igual en la hora del local: el corte del servidor a las 18:00 son las 17:00 del local
+    const invierno = { operationalDate: viernes, hourOccupies: '16:50:00', shift: null, touch: [{ hourTouch: '16:59:00' }, { hourTouch: '17:00:00' }] };
+    stampShifts(invierno, { schedule: HORARIO_DORAL, winterActive: true });
+    assert.deepEqual(invierno.touch.map(touch => touch.shift), ['day', 'night']);
+});
+
+test('turno de los toques: sin hora que decida, el de su rotación; sin horario, nada se inventa', async () => {
+    const { stampShifts } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    const viernes = dayToDate('2026-12-04');
+
+    const sinHora = { operationalDate: viernes, hourOccupies: '17:20:00', shift: null, touch: [{ hourTouch: '' }] };
+    stampShifts(sinHora, { schedule: HORARIO_DORAL });
+    assert.equal(sinHora.touch[0].shift, 'night', 'el de su rotación');
+
+    //  Sin horario: la rotación se queda con el que trajo, y el toque toma ese
+    const sinHorario = { operationalDate: viernes, hourOccupies: '17:20:00', shift: 'day', touch: [{ hourTouch: '18:00:00' }] };
+    assert.deepEqual(stampShifts(sinHorario, { schedule: null }), { rotation: false, touches: 1, overruled: 0 }, 'llegó sin turno: no se lo lleva la contraria a nadie');
+    assert.equal(sinHorario.shift, 'day');
+    assert.equal(sinHorario.touch[0].shift, 'day');
+
+    //  Sin horario y sin turno en la rotación: null
+    const nada = { operationalDate: viernes, hourOccupies: '', shift: null, touch: [{ hourTouch: '12:00:00' }] };
+    stampShifts(nada, { schedule: null });
+    assert.equal(nada.touch[0].shift ?? null, null, 'ningún turno inventado');
+});
+
+test('turno de los toques: el modelo lo guarda, y solo «day», «night» o null', async () => {
+    const { default: RotationModel } = await import('../src/apiServises/rotation/rotation.model.js');
+    const rotation = new RotationModel({ establishment: '507f1f77bcf86cd799439011', clientId: 'c1', tableNumber: '5', touch: [{ name: 'G1', hourTouch: '17:10:00', shift: 'night' }, { name: 'G2', hourTouch: '12:00:00' }] });
+    assert.equal(rotation.touch[0].shift, 'night');
+    assert.equal(rotation.touch[1].shift, null, 'por defecto, null');
+    rotation.touch[1].shift = 'tarde';
+    const error = rotation.validateSync();
+    assert.ok(error?.errors?.['touch.1.shift'], 'un turno que no existe no se guarda');
+});
+
+
+test('turno de los toques: Mesas lo manda como lo calculó, y uno que no existe es un 400', async () => {
+    const { touchValidate } = await import('../src/apiServises/rotation/rotation.schema.js');
+    const OPC = { abortEarly: false, stripUnknown: true };
+    assert.equal((await touchValidate.validate({ hourTouch: '17:10:00', shift: 'night' }, OPC)).shift, 'night');
+    assert.equal((await touchValidate.validate({ hourTouch: '17:10:00' }, OPC)).shift, null, 'un Jarvis de antes no lo manda');
+    await assert.rejects(touchValidate.validate({ hourTouch: '17:10:00', shift: 'tarde' }, OPC), /turno del toque/);
 });
