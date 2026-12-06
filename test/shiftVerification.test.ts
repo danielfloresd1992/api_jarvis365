@@ -4,6 +4,7 @@ import {
     summaryQueryValidate, openValidate, checkValidate, recoveredRotationValidate, recoveredTouchValidate, closeValidate,
     commentValidate, commentEditValidate, commentIdValidate, COMMENT_MAX,
     tableCorrectionValidate, managerCorrectionValidate, touchTimeCorrectionValidate, touchIdValidate,
+    momentTimeCorrectionValidate, momentOrderProblem, MOMENT_ACTIONS,
     PASSES, CHECK_STATUSES, ORIGINS, HISTORY_ACTIONS, DELAY_KINDS,
 } from '../src/apiServises/shiftVerification/shiftVerification.schema.js';
 import {
@@ -11,6 +12,8 @@ import {
     operatorRotations, findEntry, passKey, finalCheck, checkOf, passProgress, passProblem, closeProblem, totalsOf,
     withSummary, summarizeDay, PEOPLE, historyEntry, DEFAULT_LIMIT, limitsOf, elapsedBetween, delaysOf,
     commentProblem, commentOf, commentOwnerProblem,
+    effectivenessOf, firstPassEffectivenessOf, originalTimes, correctionGap, MOMENT_TOLERANCE, TOUCH_TOLERANCE,
+    touchShiftOf, touchesOfShift, crossesInto, scopeOf, momentShiftOf, carriedProblem, mergeCarriedMarks,
 } from '../src/apiServises/shiftVerification/shiftVerification.lib.js';
 import ShiftVerificationModel from '../src/apiServises/shiftVerification/shiftVerification.model.js';
 
@@ -365,7 +368,11 @@ test('viaja poblado: el local, las tres personas, cada rotación con quién la c
     assert.match(byPath.get('comments.user').select, /img/);   // quien comenta, con su foto
     for (const path of ['rotations.first.checkedBy', 'rotations.touches.second.checkedBy']) assert.match(byPath.get(path).select, /img/);   // quien marca, también
     const rotation = byPath.get('rotations.rotation').select;
-    for (const field of ['hourOccupies', 'touch', 'firstAttentionDelay', 'cleaningDelay', 'status']) assert.match(rotation, new RegExp(field));
+    for (const field of ['hourOccupies', 'touch', 'firstAttentionDelay', 'cleaningDelay', 'status', 'closedAt', 'updatedBy']) assert.match(rotation, new RegExp(field));
+    //  Quién la creó y quién la siguió llevando, los dos con su foto
+    const nested = byPath.get('rotations.rotation').populate;
+    assert.deepEqual(nested.map(item => item.path), ['createdBy', 'updatedBy']);
+    for (const item of nested) assert.match(item.select, /img/);
 });
 
 
@@ -456,7 +463,7 @@ test('el historial apunta quién, qué, en cuál de las dos y de qué marca a cu
 });
 
 test('el modelo guarda el historial y rechaza una acción que no existe o sin quién', () => {
-    assert.deepEqual(HISTORY_ACTIONS, ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime']);
+    assert.deepEqual(HISTORY_ACTIONS, ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime', 'correctOccupies', 'correctBreakUp', 'correctCleaning']);
     const valid = new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'day', history: [historyEntry({ action: 'close', userId: ANA, pass: 1 })] });
     assert.equal(valid.validateSync(), undefined);
     assert.equal(valid.history[0].action, 'close');
@@ -686,4 +693,443 @@ test('corregir: las horas de un toque, con inicio siempre y el fin nunca antes d
     //  Antes de las 08:00 es de la madrugada siguiente: de las 23:59:30 a las 00:00:20 vale; de las 08:00:10 a las 07:59:59, también (es el día siguiente)
     assert.equal((await touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '23:59:30', hourTouchFinish: '00:00:20' }, OPC)).hourTouchFinish, '00:00:20');
     await assert.rejects(touchTimeCorrectionValidate.validate({ pass: 1, hourTouch: '00:00:20', hourTouchFinish: '23:59:30' }, OPC), /no puede terminar antes de empezar/);
+});
+
+
+
+//  ── CORREGIR OCUPA, DESOCUPA Y LIMPIEZA (pedido del usuario, 2026-12-05) ──────
+
+test('corregir una hora de la rotación: cuál de las tres y la hora, que no puede faltar', async () => {
+    assert.deepEqual(await momentTimeCorrectionValidate.validate({ pass: 1, field: 'hourOccupies', value: '13:52:24' }, OPC), { pass: 1, field: 'hourOccupies', value: '13:52:24' });
+    assert.deepEqual(MOMENT_ACTIONS, { hourOccupies: 'correctOccupies', breakUp: 'correctBreakUp', tableCleaning: 'correctCleaning' });
+    await assert.rejects(momentTimeCorrectionValidate.validate({ pass: 1, field: 'hourFirstAttention', value: '13:52:24' }, OPC), /Ocupa, Desocupa y Limpieza/);
+    await assert.rejects(momentTimeCorrectionValidate.validate({ pass: 1, field: 'breakUp', value: '' }, OPC), /Falta la hora corregida/);
+    await assert.rejects(momentTimeCorrectionValidate.validate({ pass: 1, value: '13:52:24' }, OPC), /Falta qué hora se corrige/);
+});
+
+test('la hora corregida va en orden: Ocupa, Desocupa, Limpieza (la madrugada va después; las que faltan no cuentan)', () => {
+    const rotation = { hourOccupies: '13:00:00', breakUp: '13:40:00', tableCleaning: '13:45:00' };
+    assert.equal(momentOrderProblem(rotation, 'hourOccupies', '13:05:00'), null);
+    assert.equal(momentOrderProblem(rotation, 'breakUp', '12:59:00'), 'Desocupa no puede ir antes de Ocupa');
+    assert.equal(momentOrderProblem(rotation, 'hourOccupies', '13:50:00'), 'Desocupa no puede ir antes de Ocupa');
+    assert.equal(momentOrderProblem(rotation, 'tableCleaning', '13:39:00'), 'Limpieza no puede ir antes de Desocupa');
+    assert.equal(momentOrderProblem({ hourOccupies: '23:50:00', breakUp: '', tableCleaning: '' }, 'breakUp', '00:30:00'), null, 'pasada la medianoche');
+    assert.equal(momentOrderProblem({ hourOccupies: '13:00:00', breakUp: '', tableCleaning: '' }, 'tableCleaning', '13:20:00'), null, 'sin Desocupa');
+});
+
+test('cuánto movió una hora la verificación, también pasada la medianoche; sin la de antes, nada', () => {
+    assert.equal(correctionGap('13:00:00', '13:01:00'), 60);
+    assert.equal(correctionGap('13:01:00', '13:00:00'), 60);
+    assert.equal(correctionGap('23:59:30', '00:00:20'), 50);
+    assert.equal(correctionGap('', '13:00:00'), null);
+});
+
+test('lo de antes de una corrección es lo de la PRIMERA; de un toque, su hora de inicio', () => {
+    const originals = originalTimes([
+        { action: 'correctOccupies', rotation: ROTACION, from: '13:10:00', to: '13:11:00' },
+        { action: 'correctOccupies', rotation: { _id: ROTACION }, from: '13:11:00', to: '13:12:00' },
+        { action: 'correctBreakUp', rotation: ROTACION, from: '', to: '13:40:00' },
+        { action: 'correctTouchTime', rotation: ROTACION, touch: TOQUE, from: '13:20:00–13:20:30', to: '13:20:20–13:20:40' },
+        { action: 'correctTable', rotation: ROTACION, from: '4', to: '5' },
+        { action: 'mark', rotation: ROTACION, from: null, to: 'confirmed' },
+    ]);
+    assert.equal(originals.get(`${ROTACION}:hourOccupies`), '13:10:00');
+    assert.equal(originals.get(`${ROTACION}:breakUp`), '');
+    assert.equal(originals.get(`${TOQUE}:touch`), '13:20:00');
+    assert.equal(originals.size, 3);
+    assert.equal(originalTimes([{ action: 'correctTouchTime', rotation: ROTACION, touch: TOQUE, from: 'sin hora' }]).get(`${TOQUE}:touch`), '');
+});
+
+
+
+//  ── LA EFECTIVIDAD DEL OPERADOR ─────────────────────────────────────────────
+// El turno de día de las pruebas: de las 08:00 a las 18:00
+
+const dayClock = (time) => (time >= '18:00:00' || time < '08:00:00' ? 'night' : 'day');
+
+// rotationOf = «una rotación de verdad», cerrada y bien anotada si no se dice otra cosa
+const rotationOf = (_id, fields = {}) => ({ _id, hourOccupies: '13:00:00', breakUp: '13:40:00', tableCleaning: '13:45:00', status: 'closed', touch: [], ...fields });
+
+test('las tolerancias: 1 minuto en Ocupa, Desocupa y Limpieza; 30 segundos en un toque', () => {
+    assert.equal(MOMENT_TOLERANCE, 60);
+    assert.equal(TOUCH_TOLERANCE, 30);
+});
+
+test('todo bien anotado es el 100 %: Ocupa, Desocupa, Limpieza y cada toque', () => {
+    const result = effectivenessOf({
+        entries: [entry('a', { first: confirmed, touches: [touchEntry('t1', { first: confirmed })] })],
+        rotations: [rotationOf('a', { touch: [{ _id: 't1', hourTouch: '13:05:00' }] })],
+        history: [], shift: 'day', shiftOf: dayClock,
+    });
+    assert.equal(result.points, 4);
+    assert.equal(result.faults, 0);
+    assert.equal(result.percent, 100);
+    assert.deepEqual(result.occupies, { expected: 1, ok: 1, recovered: 0, missing: 0, late: 0, otherShift: 0 });
+});
+
+test('una hora corregida resta si se movió MÁS de la tolerancia; justo la tolerancia, no', () => {
+    const history = [
+        { action: 'correctOccupies', rotation: 'a', from: '13:00:00', to: '13:01:00' },           //  60 s: bien
+        { action: 'correctBreakUp', rotation: 'a', from: '13:40:00', to: '13:41:01' },            //  61 s: resta
+        { action: 'correctTouchTime', rotation: 'a', touch: 't1', from: '13:05:00–13:05:20', to: '13:05:30–13:05:50' },   //  30 s: bien
+        { action: 'correctTouchTime', rotation: 'a', touch: 't2', from: '13:10:00', to: '13:10:31' },                     //  31 s: resta
+    ];
+    const result = effectivenessOf({
+        entries: [entry('a', { first: confirmed, touches: [touchEntry('t1', { first: confirmed }), touchEntry('t2', { first: confirmed })] })],
+        rotations: [rotationOf('a', { hourOccupies: '13:01:00', breakUp: '13:41:01', touch: [{ _id: 't1', hourTouch: '13:05:30' }, { _id: 't2', hourTouch: '13:10:31' }] })],
+        history, shift: 'day', shiftOf: dayClock,
+    });
+    assert.equal(result.occupies.ok, 1);
+    assert.equal(result.breakUp.late, 1);
+    assert.deepEqual([result.touches.ok, result.touches.late], [1, 1]);
+    assert.equal(result.points, 5);
+    assert.equal(result.faults, 2);
+    assert.equal(result.percent, 60);
+});
+
+test('80 Ocupa piden 80 Desocupa y 80 Limpieza: la que falta en una cerrada, o la que puso la verificación, resta', () => {
+    const result = effectivenessOf({
+        entries: [entry('a', { first: confirmed }), entry('b', { first: confirmed })],
+        rotations: [rotationOf('a', { breakUp: '', tableCleaning: '' }), rotationOf('b', { breakUp: '13:42:00' })],
+        history: [{ action: 'correctBreakUp', rotation: 'b', from: '', to: '13:42:00' }],
+        shift: 'day', shiftOf: dayClock,
+    });
+    assert.equal(result.breakUp.missing, 2, 'a no la tiene; a b se la puso la verificación');
+    assert.equal(result.cleaning.missing, 1);
+    assert.equal(result.points, 6);
+    assert.equal(result.faults, 3);
+    assert.equal(result.percent, 50);
+});
+
+test('una rotación que cierra en el otro turno, o que sigue abierta sin cerrar, no pide Desocupa ni Limpieza', () => {
+    const result = effectivenessOf({
+        entries: [entry('a', { first: confirmed }), entry('b', { first: confirmed })],
+        rotations: [
+            rotationOf('a', { hourOccupies: '17:30:00', breakUp: '18:20:00', tableCleaning: '18:25:00' }),
+            rotationOf('b', { breakUp: '', tableCleaning: '', status: 'open' }),
+        ],
+        history: [], shift: 'day', shiftOf: dayClock,
+    });
+    assert.equal(result.breakUp.otherShift, 1);
+    assert.equal(result.cleaning.otherShift, 1);
+    assert.equal(result.breakUp.expected, 0);
+    assert.equal(result.points, 2, 'solo las dos Ocupa');
+    assert.equal(result.percent, 100);
+});
+
+test('lo recuperado resta en todo lo suyo, y lo anotado que no está en el video suma un fallo', () => {
+    const result = effectivenessOf({
+        entries: [
+            entry('a', { first: confirmed, touches: [touchEntry('t1', { origin: 'verification', first: confirmed }), touchEntry('t2', { first: notFound })] }),
+            entry('b', { origin: 'verification', first: confirmed }),
+            entry('c', { first: notFound }),
+            entry('d', { origin: 'verification', first: notFound }),   //  recuperada y luego quitada: no cuenta
+        ],
+        rotations: [
+            rotationOf('a', { touch: [{ _id: 't1', hourTouch: '13:05:00' }, { _id: 't2', hourTouch: '13:06:00' }] }),
+            rotationOf('b'), rotationOf('c'), rotationOf('d'),
+        ],
+        history: [], shift: 'day', shiftOf: dayClock,
+    });
+    assert.equal(result.occupies.recovered, 1);
+    assert.equal(result.breakUp.recovered, 1);
+    assert.equal(result.touches.recovered, 1);
+    assert.deepEqual(result.extra, { rotations: 1, touches: 1 });
+    //  a: 3 bien + 1 toque recuperado; b: 3 recuperados; c: 1 de más; t2: 1 de más
+    assert.equal(result.points, 9);
+    assert.equal(result.faults, 6);
+    assert.equal(result.percent, 33.3);
+});
+
+test('los toques, aparte el PRIMERO de cada mesa (el más temprano de los que pasaron) y los OTROS', () => {
+    const result = effectivenessOf({
+        entries: [
+            //  a: la verificación recuperó uno ANTES del primero del operador: ese pasa a ser el primero
+            entry('a', { first: confirmed, touches: [touchEntry('t1', { first: confirmed }), touchEntry('t-video', { origin: 'verification', first: confirmed }), touchEntry('t2', { first: confirmed })] }),
+            //  b: el que era el primero no está en el video: el siguiente pasa a serlo
+            entry('b', { first: confirmed, touches: [touchEntry('t3', { first: notFound }), touchEntry('t4', { first: confirmed })] }),
+            //  c: pasada la medianoche, las 23:50 van antes que las 00:10; uno sin hora nunca es el primero
+            entry('c', { first: confirmed, touches: [touchEntry('t5', { first: confirmed }), touchEntry('t6', { first: confirmed }), touchEntry('t7', { first: confirmed })] }),
+        ],
+        rotations: [
+            rotationOf('a', { touch: [{ _id: 't1', hourTouch: '13:20:00' }, { _id: 't-video', hourTouch: '13:05:00' }, { _id: 't2', hourTouch: '13:30:00' }] }),
+            rotationOf('b', { touch: [{ _id: 't3', hourTouch: '13:02:00' }, { _id: 't4', hourTouch: '13:10:00' }] }),
+            rotationOf('c', { hourOccupies: '23:40:00', breakUp: '', tableCleaning: '', status: 'open', touch: [{ _id: 't5', hourTouch: '00:10:00' }, { _id: 't6', hourTouch: '23:50:00' }, { _id: 't7', hourTouch: '' }] }),
+        ],
+        history: [], shift: 'night', shiftOf: dayClock,
+    });
+    assert.deepEqual(result.firstTouches, { expected: 3, ok: 2, recovered: 1, missing: 0, late: 0, otherShift: 0 }, 'a: t-video; b: t4; c: t6');
+    assert.deepEqual(result.otherTouches, { expected: 4, ok: 3, recovered: 0, missing: 1, late: 0, otherShift: 0 }, 't1, t2, t5 y t7 (sin hora)');
+    assert.equal(result.touches.expected, result.firstTouches.expected + result.otherTouches.expected);
+    assert.equal(result.touches.recovered + result.touches.missing, 2);
+    assert.equal(result.extra.touches, 1, 't3 no está en el video');
+});
+
+test('la efectividad sale igual de la verificación poblada (sin las rotaciones aparte); sin nada que anotar, null', () => {
+    const populated = effectivenessOf({ entries: [entry(rotationOf('a'), { first: confirmed })], history: [], shift: 'day', shiftOf: dayClock });
+    assert.equal(populated.points, 3);
+    assert.equal(populated.percent, 100);
+    assert.equal(effectivenessOf({ entries: [], history: [], shift: 'day' }).percent, null);
+});
+
+//  ── LA EFECTIVIDAD DE LA VERIFICACIÓN 1, SEGÚN LA 2 ─────────────────────────
+
+test('la verificación 1: mientras la 2 no toca nada, todo lo suyo queda en pie (100 %)', () => {
+    const result = firstPassEffectivenessOf({
+        entries: [
+            entry('a', { first: confirmed, touches: [touchEntry('t1', { first: confirmed })] }),
+            entry('b', { first: notFound }),   //  la quitó la 1 y la 2 no dice otra cosa: bien quitada, no cuenta
+        ],
+        rotations: [rotationOf('a', { touch: [{ _id: 't1', hourTouch: '13:05:00' }] }), rotationOf('b')],
+        history: [], shift: 'day', shiftOf: dayClock,
+    });
+    assert.equal(result.points, 4);
+    assert.equal(result.faults, 0);
+    assert.equal(result.percent, 100);
+});
+
+test('la verificación 1: resta lo que arregló la 2 (se le escapó, sin hora, corregido, de más); lo nacido después, no', () => {
+    const check2 = (status) => ({ ...confirmed, status, checkedBy: LUIS });
+    const result = firstPassEffectivenessOf({
+        entries: [
+            entry('a', { first: confirmed, second: check2('confirmed'), touches: [
+                touchEntry('t1', { first: confirmed }),                                         //  bien (la 2 lo movió 20 s)
+                touchEntry('t2', { first: notFound, second: check2('confirmed') }),             //  la 1 lo quitó y sí está
+                touchEntry('t3', { origin: 'verification', second: check2('confirmed') }),     //  lo recuperó la 2: el primero
+                touchEntry('t4', { first: confirmed, second: check2('notFound') }),             //  la 1 lo dio por bueno y no está
+            ] }),
+            entry('b', { first: notFound, second: check2('confirmed'), touches: [touchEntry('t5')] }),   //  la 1 la quitó y sí está
+            entry('c', { origin: 'verification', second: check2('confirmed') }),                         //  la recuperó la 2
+            entry('d', { first: confirmed, second: check2('notFound') }),                                 //  de más
+            entry('e', { second: check2('confirmed') }),                                                  //  nació después de cerrar la 1
+            entry('f', { origin: 'verification', first: confirmed, second: check2('confirmed') }),       //  la recuperó la 1: bien
+        ],
+        rotations: [
+            rotationOf('a', { hourOccupies: '13:02:00', touch: [{ _id: 't1', hourTouch: '13:05:20' }, { _id: 't2', hourTouch: '13:10:00' }, { _id: 't3', hourTouch: '13:03:00' }, { _id: 't4', hourTouch: '13:20:00' }] }),
+            rotationOf('b', { touch: [{ _id: 't5', hourTouch: '13:30:00' }] }),
+            rotationOf('c'), rotationOf('d'), rotationOf('e'), rotationOf('f'),
+        ],
+        history: [
+            { action: 'correctOccupies', pass: 2, rotation: 'a', from: '13:00:00', to: '13:02:00' },                       //  2 min: corregido
+            { action: 'correctTouchTime', pass: 2, rotation: 'a', touch: 't1', from: '13:05:00–13:05:20', to: '13:05:20' },  //  20 s: bien
+            { action: 'correctBreakUp', pass: 1, rotation: 'f', from: '13:30:00', to: '13:40:00' },                        //  de la 1: no le resta
+            { action: 'correctCleaning', pass: 2, rotation: 'f', from: '', to: '13:45:00' },                                //  la puso la 2: sin hora
+        ],
+        shift: 'day', shiftOf: dayClock,
+    });
+    assert.deepEqual(result.occupies, { expected: 4, ok: 1, recovered: 2, missing: 0, late: 1, otherShift: 0 }, 'a corregida; b y c se le escaparon; f bien');
+    assert.deepEqual(result.breakUp, { expected: 4, ok: 2, recovered: 2, missing: 0, late: 0, otherShift: 0 });
+    assert.deepEqual(result.cleaning, { expected: 4, ok: 1, recovered: 2, missing: 1, late: 0, otherShift: 0 });
+    assert.deepEqual(result.firstTouches, { expected: 2, ok: 0, recovered: 2, missing: 0, late: 0, otherShift: 0 }, 't3 en a; t5 en b');
+    assert.deepEqual(result.otherTouches, { expected: 2, ok: 1, recovered: 1, missing: 0, late: 0, otherShift: 0 }, 't1 bien; t2 se le escapó');
+    assert.deepEqual(result.extra, { rotations: 1, touches: 1 }, 'd y t4');
+    assert.equal(result.points, 18);
+    assert.equal(result.faults, 13);
+    assert.equal(result.percent, 27.8);
+});
+
+test('el modelo guarda la efectividad del último cierre; null hasta entonces', () => {
+    const fresh = new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'day' });
+    assert.equal(fresh.effectiveness, null);
+    const closed = new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'day', effectiveness: { percent: 87.5, points: 8, faults: 1 } });
+    assert.equal(closed.validateSync(), undefined);
+    assert.equal(closed.effectiveness.percent, 87.5);
+    assert.equal(fresh.firstPassEffectiveness, null, 'la de la verificación 1, hasta cerrar la 2');
+    const reviewed = new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'day', firstPassEffectiveness: { percent: 90, points: 10, faults: 1 } });
+    assert.equal(reviewed.firstPassEffectiveness.percent, 90);
+});
+
+
+
+//  ── LO QUE PASA AL OTRO TURNO (pedido del usuario, 2026-12-06) ──────────────
+// «En la verificación diurna no quiero traer toques nocturnos»: cada toque va a la verificación del turno de su hora, y
+// una rotación diurna que sigue en la noche entra en la nocturna, heredada. El cambio de turno de estas pruebas, a las
+// 17:00; la mesa del ejemplo del usuario, sentada a las 16:55 y con la Desocupa a las 17:16.
+
+const clock17 = (time) => (time >= '17:00:00' || time < '08:00:00' ? 'night' : 'day');
+
+// crossing = «la mesa del ejemplo del usuario»: un toque de día, uno de noche, y la Desocupa y la Limpieza de noche
+const crossing = (fields = {}) => ({
+    _id: 'r1', shift: 'day', tableNumber: '12', hourOccupies: '16:55:00', breakUp: '17:16:00', tableCleaning: '17:20:00', status: 'closed',
+    touch: [{ _id: 't1', hourTouch: '16:58:00', shift: 'day' }, { _id: 't2', hourTouch: '17:10:00', shift: 'night' }],
+    ...fields,
+});
+
+test('el turno de un toque: el que le puso el servidor; sin él, el de su hora y, sin hora, el de su rotación', () => {
+    assert.equal(touchShiftOf({ hourTouch: '16:58:00', shift: 'night' }, 'day', clock17), 'night', 'manda el del servidor');
+    assert.equal(touchShiftOf({ hourTouch: '17:10:00' }, 'day', clock17), 'night', 'un toque de antes del 2026-12-05, por su hora');
+    assert.equal(touchShiftOf({ hourTouch: '' }, 'day', clock17), 'day', 'sin hora, el de su mesa');
+    assert.equal(touchShiftOf({ hourTouch: '17:10:00' }, 'day'), 'day', 'sin horario, el de su mesa');
+    assert.deepEqual(touchesOfShift(crossing(), 'day', clock17).map(touch => touch._id), ['t1']);
+    assert.deepEqual(touchesOfShift(crossing(), 'night', clock17).map(touch => touch._id), ['t2']);
+});
+
+test('una rotación diurna que sigue en la noche entra heredada en la nocturna: por un toque nocturno o por su Desocupa o su Limpieza', () => {
+    assert.equal(scopeOf(crossing(), 'day', clock17), 'own');
+    assert.equal(scopeOf(crossing(), 'night', clock17), 'carried');
+    const onlyBreakUp = crossing({ touch: [{ _id: 't1', hourTouch: '16:58:00', shift: 'day' }] });
+    assert.equal(crossesInto(onlyBreakUp, 'night', clock17), true, 'el ejemplo del usuario: la Desocupa a las 17:16');
+    const onlyCleaning = crossing({ breakUp: '16:59:00', tableCleaning: '17:02:00', touch: [] });
+    assert.equal(crossesInto(onlyCleaning, 'night', clock17), true);
+    const allDay = crossing({ breakUp: '16:59:00', tableCleaning: '16:59:30', touch: [{ _id: 't1', hourTouch: '16:58:00', shift: 'day' }] });
+    assert.equal(scopeOf(allDay, 'night', clock17), null, 'la que acaba de día no pasa');
+    assert.equal(scopeOf({ ...crossing(), shift: 'night', hourOccupies: '17:05:00' }, 'night', clock17), 'own');
+    assert.equal(scopeOf({ ...crossing(), shift: 'night', hourOccupies: '17:05:00' }, 'day', clock17), null, 'una nocturna nunca pasa a la diurna');
+    assert.equal(scopeOf(crossing({ takeOut: true }), 'night', clock17), null, 'un pedido para llevar no entra');
+    assert.equal(scopeOf(crossing({ tableNumber: '#3' }), 'day', clock17), null);
+});
+
+test('poner al día: la diurna se queda sin los toques nocturnos; la nocturna trae la heredada con solo esos', () => {
+    const rotation = { ...crossing(), scope: 'own' };
+    const marked = [entry('r1', { first: confirmed, touches: [touchEntry('t1', { first: confirmed }), touchEntry('t2', { first: confirmed })] })];
+    const day = syncEntries(marked, [rotation], { shift: 'day', shiftOf: clock17 }).entries;
+    assert.equal(day.length, 1);
+    assert.equal(day[0].carried, false);
+    assert.deepEqual(day[0].first, confirmed, 'la marca de la rotación se queda');
+    assert.deepEqual(day[0].touches.map(touch => touch.touch), ['t1'], 'el toque nocturno sale de la diurna');
+    assert.deepEqual(day[0].touches[0].first, confirmed);
+
+    const night = syncEntries([], [{ ...crossing(), scope: 'carried' }], { shift: 'night', shiftOf: clock17 }).entries;
+    assert.equal(night.length, 1);
+    assert.equal(night[0].carried, true);
+    assert.equal(night[0].first, null);
+    assert.deepEqual(night[0].touches.map(touch => touch.touch), ['t2']);
+
+    const withoutShift = syncEntries([], [rotation]).entries;
+    assert.deepEqual(withoutShift[0].touches.map(touch => touch.touch), ['t1', 't2'], 'sin turno (como antes), todos');
+});
+
+test('una heredada no cuenta como rotación del turno: ni en el avance ni en el resultado; sus toques sí', () => {
+    const entries = [
+        entry('a', { first: confirmed, touches: [touchEntry('ta', { first: confirmed })] }),
+        entry('r1', { carried: true, touches: [touchEntry('t2', { first: confirmed }), touchEntry('t3')] }),
+    ];
+    assert.deepEqual(passProgress(entries, 1), { checked: 3, total: 4 }, 'a, ta, t2 y t3: la heredada misma no se marca');
+    assert.match(closeProblem({ rotations: entries }, 1), /Falta 1 por revisar/);
+    const totals = totalsOf(entries);
+    assert.equal(totals.rotations.recorded, 1);
+    assert.equal(totals.rotations.total, 1);
+    assert.equal(totals.touches.recorded, 3);
+    assert.equal(totals.touches.confirmed, 2);
+    assert.equal(totals.touches.pending, 1);
+    assert.equal(operatorRotations(entries, [{ _id: 'a' }, { _id: 'r1', scope: 'carried' }]).length, 1, 'el operador de la noche no es quien anotó la heredada');
+});
+
+test('lo que no puede cambiar la nocturna en una heredada: ni marcarla, ni la mesa, ni la Ocupa, ni lo de antes del cambio de turno', () => {
+    const rotation = crossing({ breakUp: '16:59:00', tableCleaning: '17:20:00' });
+    const carried = entry('r1', { carried: true });
+    const own = entry('r1');
+    const problem = (verificationEntry, shift, change) => carriedProblem({ entry: verificationEntry, rotation, shift, shiftOf: clock17, change });
+    assert.match(problem(carried, 'night', { kind: 'check' }), /turno diurno/);
+    assert.match(problem(carried, 'night', { kind: 'table' }), /verificación diurna/);
+    assert.match(problem(carried, 'night', { kind: 'moment', field: 'hourOccupies', value: '16:50:00' }), /turno diurno/);
+    assert.match(problem(carried, 'night', { kind: 'moment', field: 'breakUp', value: '17:05:00' }), /turno diurno/, 'la Desocupa de las 16:59 es de la diurna');
+    assert.equal(problem(carried, 'night', { kind: 'moment', field: 'tableCleaning', value: '17:25:00' }), null, 'la Limpieza de las 17:20, sí');
+    assert.match(problem(carried, 'night', { kind: 'moment', field: 'tableCleaning', value: '16:59:30' }), /solo se corrigen las horas nocturnas/);
+    assert.equal(problem(carried, 'night', { kind: 'touch', hourTouch: '17:30:00' }), null, 'recuperarle un toque nocturno, sí');
+    assert.match(problem(carried, 'night', { kind: 'touch', hourTouch: '16:57:00' }), /turno diurno: va en la verificación diurna/);
+
+    assert.equal(problem(own, 'day', { kind: 'check' }), null);
+    assert.equal(problem(own, 'day', { kind: 'table' }), null);
+    assert.equal(problem(own, 'day', { kind: 'moment', field: 'breakUp', value: '16:58:00' }), null);
+    assert.match(problem(own, 'day', { kind: 'moment', field: 'tableCleaning', value: '17:21:00' }), /turno nocturno: se corrige en la verificación nocturna/);
+    assert.match(problem(own, 'day', { kind: 'touch', hourTouch: '17:10:00' }), /turno nocturno/, 'un toque nocturno no se recupera en la diurna');
+    const empty = crossing({ breakUp: '', tableCleaning: '' });
+    assert.equal(momentShiftOf(empty, 'breakUp', clock17), 'day', 'una Desocupa vacía es de la verificación de la rotación');
+    assert.equal(carriedProblem({ entry: own, rotation: empty, shift: 'day', shiftOf: clock17, change: { kind: 'moment', field: 'breakUp', value: '17:16:00' } }), null, 'la diurna la puede llenar, aunque sea de noche');
+});
+
+test('una rotación recuperada va a la verificación de su Ocupa', () => {
+    const recover = (shift, hourOccupies) => carriedProblem({ entry: null, rotation: null, shift, shiftOf: clock17, change: { kind: 'occupies', hourOccupies } });
+    assert.match(recover('night', '16:50:00'), /ocupada a las 16:50:00 es del turno diurno: se recupera en la verificación diurna/, 'entre dos heredadas de la nocturna');
+    assert.equal(recover('night', '17:30:00'), null);
+    assert.equal(recover('night', '01:10:00'), null, 'la madrugada es de la nocturna');
+    assert.match(recover('day', '17:00:00'), /turno nocturno: se recupera en la verificación nocturna/, 'el cambio de turno ya es de noche');
+    assert.equal(recover('day', '16:59:59'), null);
+    assert.equal(carriedProblem({ entry: null, rotation: null, shift: 'day', shiftOf: () => null, change: { kind: 'occupies', hourOccupies: '18:00:00' } }), null, 'sin horario no se decide: la de la verificación');
+});
+
+test('la efectividad de la noche en una heredada: sin Ocupa; la Desocupa y la Limpieza nocturnas; sus toques son «otros» si la mesa tuvo toques de día', () => {
+    const carried = entry('r1', { carried: true, touches: [touchEntry('t2', { first: confirmed })] });
+    const night = effectivenessOf({ entries: [carried], rotations: [crossing()], history: [], shift: 'night', shiftOf: clock17 });
+    assert.equal(night.occupies.expected, 0, 'la Ocupa es de la diurna');
+    assert.equal(night.breakUp.expected, 1);
+    assert.equal(night.cleaning.expected, 1);
+    assert.equal(night.firstTouches.expected, 0, 'su primer toque fue de día (16:58)');
+    assert.equal(night.otherTouches.expected, 1);
+    assert.equal(night.percent, 100);
+
+    const nightOnly = crossing({ touch: [{ _id: 't2', hourTouch: '17:10:00', shift: 'night' }] });
+    const first = effectivenessOf({ entries: [carried], rotations: [nightOnly], history: [], shift: 'night', shiftOf: clock17 });
+    assert.equal(first.firstTouches.expected, 1, 'sin toques de día, el primero de la noche es su primer toque');
+
+    const empty = effectivenessOf({ entries: [carried], rotations: [crossing({ breakUp: '', tableCleaning: '' })], history: [], shift: 'night', shiftOf: clock17 });
+    assert.equal(empty.breakUp.expected, 0, 'una Desocupa vacía la pide la diurna, no la nocturna');
+
+    const day = effectivenessOf({
+        entries: [entry('r1', { first: confirmed, touches: [touchEntry('t1', { first: confirmed })] })],
+        rotations: [crossing()], history: [], shift: 'day', shiftOf: clock17,
+    });
+    assert.equal(day.occupies.expected, 1);
+    assert.equal(day.breakUp.otherShift, 1, 'la diurna deja la Desocupa nocturna');
+    assert.equal(day.touches.expected, 1);
+});
+
+test('la verificación 1 en una heredada: cuenta si miró sus toques; un toque que la 2 recuperó se le escapó', () => {
+    const rotation = crossing({ touch: [...crossing().touch, { _id: 't3', hourTouch: '17:12:00', shift: 'night' }] });
+    const reviewed = entry('r1', {
+        carried: true,
+        touches: [touchEntry('t2', { first: confirmed }), touchEntry('t3', { origin: 'verification', second: confirmed })],
+    });
+    const result = firstPassEffectivenessOf({ entries: [reviewed], rotations: [rotation], history: [], shift: 'night', shiftOf: clock17 });
+    assert.equal(result.touches.expected, 2);
+    assert.equal(result.touches.recovered, 1, 't3: se le escapó a la 1');
+    assert.equal(result.breakUp.expected, 1, 'sus horas nocturnas también eran suyas');
+    const unseen = firstPassEffectivenessOf({ entries: [entry('r1', { carried: true, touches: [touchEntry('t2')] })], rotations: [rotation], history: [], shift: 'night', shiftOf: clock17 });
+    assert.equal(unseen.points, 0, 'la 1 no miró nada de ella');
+});
+
+test('las demoras van al turno en que empiezan: la limpieza de una Desocupa nocturna, a la nocturna', () => {
+    const rotation = crossing({ hourFirstAttention: '17:05:00', breakUp: '17:16:00', tableCleaning: '17:30:00' });
+    const limits = { attention: '00:03:30', cleaning: '00:03:30' };
+    const day = delaysOf([entry('r1', { first: confirmed })], [rotation], limits, { shift: 'day', shiftOf: clock17 });
+    assert.deepEqual(day.items.map(item => item.kind), ['attention'], 'la primera atención, de la rotación (de día)');
+    const night = delaysOf([entry('r1', { carried: true })], [rotation], limits, { shift: 'night', shiftOf: clock17 });
+    assert.deepEqual(night.items.map(item => item.kind), ['cleaning']);
+    const before = delaysOf([entry('r1', { first: confirmed })], [rotation], limits);
+    assert.deepEqual(before.items.map(item => item.kind), ['attention', 'cleaning'], 'sin turno, como antes');
+});
+
+test('las marcas para Mesas: la heredada no pisa a la de su turno; sus toques van en la entrada de la diurna', () => {
+    const day = { verification: 'v1', establishment: LOCAL, day: '2026-12-05', shift: 'day', rotations: [
+        { rotation: 'r1', clientId: 'c1', origin: 'operator', carried: false, first: { status: 'confirmed' }, second: null, touches: [{ touch: 't1', clientId: 'ct1' }] },
+    ] };
+    const night = { verification: 'v2', establishment: LOCAL, day: '2026-12-05', shift: 'night', rotations: [
+        { rotation: 'r1', clientId: 'c1', origin: 'operator', carried: true, first: null, second: null, touches: [{ touch: 't2', clientId: 'ct2' }] },
+        { rotation: 'r9', clientId: 'c9', origin: 'operator', carried: false, first: { status: 'confirmed' }, second: null, touches: [] },
+    ] };
+    const [mergedDay, mergedNight] = mergeCarriedMarks([day, night]);
+    assert.deepEqual(mergedDay.rotations[0].touches.map(touch => touch.touch), ['t1', 't2']);
+    assert.deepEqual(mergedNight.rotations.map(item => item.rotation), ['r9'], 'la heredada sale de la nocturna');
+    assert.equal(day.rotations[0].touches.length, 1, 'no cambia lo que recibe');
+    const [alone] = mergeCarriedMarks([night]);
+    assert.deepEqual(alone.rotations.map(item => item.rotation), ['r1', 'r9'], 'sin la diurna, la heredada se queda');
+});
+
+test('lo que la verificación deja fijo en una rotación que está en las dos: la marca de su turno y los toques de las dos', async () => {
+    const { mergedEntryOf, lockOf } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const day = { rotations: [entry('r1', { first: confirmed, touches: [touchEntry('t1', { first: confirmed })] })] };
+    const night = { rotations: [entry('r1', { carried: true, touches: [touchEntry('t2', { first: confirmed })] })] };
+    const lock = lockOf(mergedEntryOf([night, day], 'r1'));
+    assert.equal(lock.verified, true, 'la heredada, sin marca, no le quita la de la diurna');
+    assert.deepEqual([...lock.touches].sort(), ['t1', 't2']);
+    assert.equal(mergedEntryOf([night], 'r1').first, null);
+    assert.equal(mergedEntryOf([], 'r1'), null);
+});
+
+test('el modelo guarda si una entrada es heredada; por defecto, no', () => {
+    const verification = new ShiftVerificationModel({ establishment: LOCAL, operationalDate: new Date(), shift: 'night', rotations: [{ rotation: ROTACION, carried: true }, { rotation: ROTACION }] });
+    assert.equal(verification.validateSync(), undefined);
+    assert.equal(verification.rotations[0].carried, true);
+    assert.equal(verification.rotations[1].carried, false);
 });

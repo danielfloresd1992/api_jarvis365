@@ -31,7 +31,17 @@ export const ORIGINS = ['operator', 'verification'];
 //   correctTable                      corrigió el número de mesa de una rotación (from → to)
 //   correctManager                    corrigió el gerente de un toque (el nombre de antes → el nuevo)
 //   correctTouchTime                  corrigió las horas de un toque ('12:57:49–12:58:31' → '12:50:00–12:50:42')
-export const HISTORY_ACTIONS = ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime'];
+//   correctOccupies / correctBreakUp / correctCleaning
+//                                     corrigió la hora de Ocupa, Desocupa o Limpieza de una rotación ('13:50:10' →
+//                                     '13:52:24'; de '' si el operador no la anotó)
+export const HISTORY_ACTIONS = ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime', 'correctOccupies', 'correctBreakUp', 'correctCleaning'];
+
+// MOMENT_ACTIONS = «las horas de una rotación que corrige la verificación, y la línea que deja cada una en el
+// historial» (pedido del usuario, 2026-12-05: «poder corregir el tiempo del ocupa… al igual que desocupa y limpieza»)
+export const MOMENT_ACTIONS = { hourOccupies: 'correctOccupies', breakUp: 'correctBreakUp', tableCleaning: 'correctCleaning' };
+
+// MOMENT_FIELDS = «esas horas»: Ocupa, Desocupa y Limpieza
+export const MOMENT_FIELDS = Object.keys(MOMENT_ACTIONS);
 
 // DELAY_KINDS = «las demoras de una mesa»: de primera atención (de Ocupa a 1ra atención) y de limpieza (de Desocupa
 // a Limpieza)
@@ -186,6 +196,34 @@ export const touchTimeCorrectionValidate = yup.object({
     const end = operationalOrder(value?.hourTouchFinish);
     return start === null || end === null || end >= start;
 });
+
+
+// ── PUT /shift-verification/id=<_id>/rotation=<_id>/time: corregir una hora de la rotación ──
+// (pedido del usuario, 2026-12-05): la de Ocupa, la de Desocupa o la de Limpieza, como se ve en el video. `field` dice
+// cuál; `value` es la hora, que no puede faltar (si el operador no la anotó, la verificación la pone). Que vaya en orden
+// con las otras —Ocupa, Desocupa, Limpieza— lo mira momentOrderProblem con la rotación delante.
+export const momentTimeCorrectionValidate = yup.object({
+    pass: pass(),
+    field: yup.string()
+        .oneOf(MOMENT_FIELDS, 'Solo se corrigen las horas de Ocupa, Desocupa y Limpieza')
+        .required('Falta qué hora se corrige: hourOccupies, breakUp o tableCleaning'),
+    value: clock('Falta la hora corregida (HH:MM:SS)'),
+});
+
+// MOMENT_NAMES = «cómo se llama cada hora», para los mensajes y el historial
+export const MOMENT_NAMES = { hourOccupies: 'Ocupa', breakUp: 'Desocupa', tableCleaning: 'Limpieza' };
+
+// momentOrderProblem = «la hora corregida no va en orden con las otras de la rotación»: Ocupa antes que Desocupa, y
+// Desocupa antes que Limpieza, en el orden del día operativo (la madrugada va después). Las que faltan no cuentan.
+// El mensaje para el 400, o null si va bien.
+export function momentOrderProblem(rotation, field, value) {
+    const times = { hourOccupies: rotation?.hourOccupies ?? '', breakUp: rotation?.breakUp ?? '', tableCleaning: rotation?.tableCleaning ?? '', [field]: value };
+    const order = MOMENT_FIELDS.map(name => ({ name, at: operationalOrder(times[name]) })).filter(moment => moment.at !== null);
+    for (let index = 1; index < order.length; index += 1) {
+        if (order[index].at < order[index - 1].at) return `${MOMENT_NAMES[order[index].name]} no puede ir antes de ${MOMENT_NAMES[order[index - 1].name]}`;
+    }
+    return null;
+}
 
 
 // ── PUT /shift-verification/id=<_id>/close: cerrar una de las dos ──

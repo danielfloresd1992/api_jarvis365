@@ -434,6 +434,17 @@ export const requestDevice = (headers) => {
 // entryOf = «lo que la verificación de turno anotó de esta rotación» (su entrada, marcada o no), o null si no está
 export const entryOf = (verification, rotationId) => verification?.rotations?.find(item => String(item.rotation?._id ?? item.rotation) === String(rotationId)) ?? null;
 
+// mergedEntryOf = «lo que anotaron de esta rotación todas las verificaciones que la tienen», en una sola entrada, o
+// null si no está en ninguna. Una rotación que pasa a la noche está en la verificación de su turno y, heredada
+// (`carried`), en la nocturna, cada una con los toques de su turno (pedido del usuario, 2026-12-06): la marca de la
+// rotación es la de su turno, y los toques, los de las dos.
+export function mergedEntryOf(verifications, rotationId) {
+    const entries = (verifications ?? []).map(verification => entryOf(verification, rotationId)).filter(Boolean);
+    if (entries.length === 0) return null;
+    const owner = entries.find(entry => !entry.carried) ?? { first: null, second: null };
+    return { ...owner, touches: entries.flatMap(entry => entry.touches ?? []) };
+}
+
 // confirmed = «la última verificación que lo miró dice que está en el video»: la 2 si dijo algo; si no, la 1 (como
 // finalCheck en shiftVerification.lib.js). Lo que la última dijo que NO está —no coincide— se puede corregir
 // (pedido del usuario, 2026-12-05; hasta entonces, cualquier marca lo dejaba fijo).

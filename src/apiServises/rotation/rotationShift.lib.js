@@ -99,6 +99,20 @@ export function shiftAtTime({ time, operationalDate, schedule, winterActive = fa
 }
 
 
+// localShiftChangeOf = «a qué hora del LOCAL empieza el turno nocturno ese día operativo»: 'HH:MM', o null si el horario
+// no lo dice. El cambio de turno del horario está en la hora del servidor: en un local de USA con el invierno en vigor,
+// el local va una hora por detrás (las 18:00 del servidor son las 17:00 del local). Lo que se le enseña a quien
+// verifica, que compara con las horas de Mesas, que son las del local.
+export function localShiftChangeOf({ operationalDate, schedule, winterActive = false }) {
+    const weekday = weekdayOf(operationalDate);
+    if (weekday === null || !schedule) return null;
+    const change = shiftChangeOf(schedule, weekday, winterActive);
+    if (change === null) return null;
+    const local = (change - (usesWinter(schedule, winterActive) ? US_WINTER_OFFSET_MINUTES : 0) + DAY_MINUTES) % DAY_MINUTES;
+    return `${String(Math.floor(local / 60)).padStart(2, '0')}:${String(local % 60).padStart(2, '0')}`;
+}
+
+
 // shiftOfRotation = «el turno de una rotación»: el de su hora de Ocupa (shiftAtTime), o null
 export const shiftOfRotation = ({ hourOccupies, operationalDate, schedule, winterActive = false }) =>
     shiftAtTime({ time: hourOccupies, operationalDate, schedule, winterActive });

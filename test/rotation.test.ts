@@ -1242,3 +1242,15 @@ test('turno de los toques: Mesas lo manda como lo calculó, y uno que no existe 
     assert.equal((await touchValidate.validate({ hourTouch: '17:10:00' }, OPC)).shift, null, 'un Jarvis de antes no lo manda');
     await assert.rejects(touchValidate.validate({ hourTouch: '17:10:00', shift: 'tarde' }, OPC), /turno del toque/);
 });
+
+test('turno: a qué hora del LOCAL empieza la noche, para enseñársela a quien verifica (en invierno, una hora antes que en el servidor)', async () => {
+    const { localShiftChangeOf } = await import('../src/apiServises/rotation/rotationShift.lib.js');
+    const viernes = dayToDate('2026-12-04');
+    const lunes = dayToDate('2026-11-30');
+    assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: HORARIO_DORAL, winterActive: false }), '17:00');
+    assert.equal(localShiftChangeOf({ operationalDate: lunes, schedule: HORARIO_DORAL, winterActive: false }), '16:45');
+    assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: HORARIO_DORAL, winterActive: true }), '17:00', 'las 18:00 del servidor son las 17:00 del local');
+    assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: { ...HORARIO_DORAL, usesUsTimezone: false }, winterActive: true }), '17:00', 'un local que no es de USA no usa el de invierno');
+    assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: null }), null);
+    assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: { shiftChange: [] } }), null);
+});

@@ -2,7 +2,7 @@ import RotationModel from './rotation.model.js';
 import RotationRemovalModel from './rotationRemoval.model.js';
 import LocalModel from '../local/local.model.js';
 import { rotationValidate, rotationQueryValidate, rotationTargetValidate, syncValidate, rotationRemoveValidate, rotationSummaryValidate, dayToDate } from './rotation.schema.js';
-import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, entryOf, lockOf, editProblem, holdVerified, requestDevice, PEOPLE } from './rotation.lib.js';
+import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, mergedEntryOf, lockOf, editProblem, holdVerified, requestDevice, PEOPLE } from './rotation.lib.js';
 import { emitRotation, emitRotationSync, emitRotationRemoved, notifyOpen } from './rotation.socket.js';
 import ShiftVerificationModel from '../shiftVerification/shiftVerification.model.js';
 import { decideShifts } from './rotationShift.service.js';
@@ -20,10 +20,11 @@ const controller = {};
 const OPTIONS = { abortEarly: false, stripUnknown: true };
 
 // lockFor = «lo que la verificación de turno dejó fijo en esta rotación» (lockOf), abierta o guardada: su mesa y su
-// Ocupa si la marcó, y los toques que marcó (pedido del usuario, 2026-11-29)
+// Ocupa si la marcó, y los toques que marcó (pedido del usuario, 2026-11-29). Con todas las verificaciones que la
+// tengan: una que pasa a la noche está también, heredada, en la nocturna (mergedEntryOf).
 const lockFor = async (rotation) => {
-    const verification = await ShiftVerificationModel.findOne({ 'rotations.rotation': rotation._id }).select('rotations').lean();
-    return lockOf(entryOf(verification, rotation._id));
+    const verifications = await ShiftVerificationModel.find({ 'rotations.rotation': rotation._id }).select('rotations').lean();
+    return lockOf(mergedEntryOf(verifications, rotation._id));
 };
 
 // REMOVED_MESSAGE = «por qué no se sube ni se guarda una rotación eliminada» (410), dicho al operador del otro equipo
@@ -462,15 +463,20 @@ controller.removeRotation = async (req, res) => {
     const rotation = await RotationModel.findById(id).select('establishment operationalDate status createdBy');
     if (!rotation) return res.status(200).json({ removed: false, _id: id });
 
-    const verification = await ShiftVerificationModel.findOne({ 'rotations.rotation': rotation._id }).select('rotations firstClosedAt').lean();
+    //  Todas las que la tengan: una que pasa a la noche está también, heredada, en la nocturna
+    const verifications = await ShiftVerificationModel.find({ 'rotations.rotation': rotation._id }).select('rotations firstClosedAt').lean();
 
-    const problem = removalProblem(rotation, req.session.userId, verification);
+    const problem = (verifications.length > 0 ? verifications : [null])
+        .map(verification => removalProblem(rotation, req.session.userId, verification))
+        .find(Boolean);
     if (problem) {
         return res.status(problem.status).json({ status: problem.status, error: problem.status === 403 ? 'Forbidden' : 'Conflict', message: problem.message });
     }
 
     await rotation.deleteOne();
-    if (verification) await ShiftVerificationModel.updateOne({ _id: verification._id }, { $pull: { rotations: { rotation: rotation._id } } });
+    if (verifications.length > 0) {
+        await ShiftVerificationModel.updateMany({ _id: { $in: verifications.map(verification => verification._id) } }, { $pull: { rotations: { rotation: rotation._id } } });
+    }
     emitRotationRemoved(rotation);
 
     return res.status(200).json({ removed: true, _id: rotation._id });

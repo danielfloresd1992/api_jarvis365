@@ -1,5 +1,6 @@
 import moment from 'moment-timezone';
 import { SHIFTS } from '../rotation/rotation.schema.js';
+import { MOMENT_ACTIONS } from './shiftVerification.schema.js';
 
 
 
@@ -81,11 +82,112 @@ export function shiftOfRotation(rotation) {
     return seconds >= DAY_STARTS && seconds < DAY_ENDS ? 'day' : 'night';
 }
 
-// isVerifiable = «la rotación entra en la verificación de ese turno»: es de una mesa (un pedido para llevar es
-// una rotación hueca, sin Ocupa ni toques) y es de ese turno
-export const isVerifiable = (rotation, shift) => rotation?.takeOut !== true
-    && !String(rotation?.tableNumber ?? '').trim().startsWith('#')
-    && shiftOfRotation(rotation) === shift;
+// isTableRotation = «es la rotación de una mesa»: un pedido para llevar es una rotación hueca, sin Ocupa ni toques
+const isTableRotation = (rotation) => rotation?.takeOut !== true
+    && !String(rotation?.tableNumber ?? '').trim().startsWith('#');
+
+// isVerifiable = «la rotación entra en la verificación de ese turno»: es de una mesa y es de ese turno
+export const isVerifiable = (rotation, shift) => isTableRotation(rotation) && shiftOfRotation(rotation) === shift;
+
+
+// ── LO QUE PASA AL OTRO TURNO (pedido del usuario, 2026-12-06) ─────────
+// «En la verificación diurna no quiero traer toques nocturnos, ya que los toques tienen una marca de turno; esos
+// toques nocturnos se deben ver en la verificación nocturna, con las rotaciones diurnas que tienen toques nocturnos.»
+//
+// Cada toque se verifica en el turno de SU hora (touch.shift, que pone el servidor con el horario del local), no en el
+// de su mesa. Una rotación diurna que sigue en la noche —una mesa sentada a las 16:55 con la Desocupa a las 17:16, o
+// con algún toque nocturno— entra también en la verificación nocturna, HEREDADA (`carried`): allí se verifican sus
+// toques nocturnos, se le pueden recuperar toques de la noche y corregir sus horas nocturnas; su mesa, su Ocupa y lo
+// de antes del cambio de turno son de la verificación diurna, que es la que dice si la rotación existe.
+//
+//     Mesa 12, Ocupa 16:55, toque 16:58, toque 17:10, Desocupa 17:16, Limpieza 17:20   (cambio de turno 17:00)
+//     verificación diurna     la rotación, su Ocupa y el toque de las 16:58
+//     verificación nocturna   heredada: el toque de las 17:10, la Desocupa y la Limpieza
+
+// LATER_SHIFT = «el turno que sigue a otro el mismo día operativo»: del diurno se pasa al nocturno, y ahí acaba
+const LATER_SHIFT = { day: 'night' };
+
+// touchShiftOf = «el turno de un toque»: el que le puso el servidor (touch.shift); el de un toque de antes de que lo
+// llevara (2026-12-05), por su hora con el horario del local (`shiftOf`) y, si eso no decide, el de su rotación
+export function touchShiftOf(touch, rotationShift, shiftOf = () => null) {
+    if (SHIFTS.includes(touch?.shift)) return touch.shift;
+    return (touch?.hourTouch ? shiftOf(touch.hourTouch) : null) ?? rotationShift ?? null;
+}
+
+// touchesOfShift = «los toques de una rotación que se verifican en ese turno» (touchShiftOf)
+export const touchesOfShift = (rotation, shift, shiftOf = () => null) => (rotation?.touch ?? [])
+    .filter(touch => touchShiftOf(touch, shiftOfRotation(rotation), shiftOf) === shift);
+
+// CROSSING_MOMENTS = «las horas de una rotación que pueden caer en el turno siguiente»: la Ocupa decide el suyo
+export const CROSSING_MOMENTS = ['breakUp', 'tableCleaning'];
+
+// crossesInto = «la rotación es del turno anterior y sigue en este»: tiene algún toque de este turno, o su Desocupa o
+// su Limpieza son de este turno (`shiftOf`)
+export function crossesInto(rotation, shift, shiftOf = () => null) {
+    const own = shiftOfRotation(rotation);
+    if (!own || LATER_SHIFT[own] !== shift) return false;
+    if (touchesOfShift(rotation, shift, shiftOf).length > 0) return true;
+    return CROSSING_MOMENTS.some(field => Boolean(rotation?.[field]) && shiftOf(rotation[field]) === shift);
+}
+
+// scopeOf = «cómo entra una rotación en la verificación de un turno»: 'own' (es de ese turno), 'carried' (es del
+// anterior y sigue en este: crossesInto) o null (no entra). Los pedidos para llevar no entran nunca.
+export function scopeOf(rotation, shift, shiftOf = () => null) {
+    if (!isTableRotation(rotation)) return null;
+    if (shiftOfRotation(rotation) === shift) return 'own';
+    return crossesInto(rotation, shift, shiftOf) ? 'carried' : null;
+}
+
+// momentShiftOf = «de qué verificación es una hora de la rotación» (Ocupa, Desocupa o Limpieza): la Ocupa, del turno
+// de la rotación; las otras, del turno en que caen y, vacías, también del de la rotación
+export function momentShiftOf(rotation, field, shiftOf = () => null) {
+    const own = shiftOfRotation(rotation);
+    if (field === 'hourOccupies' || !rotation?.[field]) return own;
+    return shiftOf(rotation[field]) ?? own;
+}
+
+// carriedProblem = «por qué esa verificación no puede cambiar eso de una rotación», o null si puede. `change`:
+//   { kind: 'check' }                       marcar la rotación misma (que está o que no está en el video)
+//   { kind: 'table' }                       corregir su número de mesa
+//   { kind: 'moment', field, value }        corregir la hora de Ocupa, Desocupa o Limpieza (value: la nueva)
+//   { kind: 'touch', hourTouch }            recuperar un toque, o llevar uno a esa hora
+//   { kind: 'occupies', hourOccupies }      recuperar una rotación entera, ocupada a esa hora (sin entry ni rotation)
+// En la heredada solo es de la verificación lo nocturno: ni la mesa, ni la Ocupa, ni marcarla, ni una hora de antes
+// del cambio de turno (pedido del usuario: «no se debería cambiar el número de mesa o la hora de Ocupa y los tiempos
+// antes de la hora nocturna»). En la propia, lo que cae en el turno siguiente es de la otra verificación. Un toque va
+// siempre a la verificación de su hora, y una rotación recuperada, a la de su Ocupa (la regla del turno).
+export function carriedProblem({ entry, rotation, shift, shiftOf = () => null, change }) {
+    const carried = Boolean(entry?.carried);
+    //  «el turno nocturno», pero «la verificación nocturna»
+    const otherName = (name) => (name === 'night' ? 'nocturno' : 'diurno');
+    const passName = (name) => (name === 'night' ? 'nocturna' : 'diurna');
+
+    if (change.kind === 'touch') {
+        const touchShift = change.hourTouch ? shiftOf(change.hourTouch) : null;
+        return touchShift && touchShift !== shift
+            ? `Un toque a las ${change.hourTouch} es del turno ${otherName(touchShift)}: va en la verificación ${passName(touchShift)}`
+            : null;
+    }
+    if (change.kind === 'occupies') {
+        const rotationShift = change.hourOccupies ? shiftOf(change.hourOccupies) : null;
+        return rotationShift && rotationShift !== shift
+            ? `Una mesa ocupada a las ${change.hourOccupies} es del turno ${otherName(rotationShift)}: se recupera en la verificación ${passName(rotationShift)}`
+            : null;
+    }
+    if (carried && change.kind === 'check') return 'Esta rotación es del turno diurno: allí se dice si está en el video. Aquí se verifican sus toques nocturnos';
+    if (carried && change.kind === 'table') return 'El número de mesa de una rotación del turno diurno se corrige en la verificación diurna';
+    if (change.kind !== 'moment') return null;
+
+    const current = momentShiftOf(rotation, change.field, shiftOf);
+    if (current && current !== shift) {
+        return `Esa hora es del turno ${otherName(current)}: se corrige en la verificación ${passName(current)}`;
+    }
+    const target = change.value ? shiftOf(change.value) : null;
+    if (carried && target && target !== shift) {
+        return `Las ${change.value} son del turno ${otherName(target)}: en una rotación heredada solo se corrigen las horas nocturnas`;
+    }
+    return null;
+}
 
 
 // majorityCreator = «quien creó la mayoría de las rotaciones»: el _id que más se repite en createdBy. En un empate,
@@ -126,11 +228,12 @@ function syncTouches(touchEntries, touches) {
 }
 
 // syncEntries = «las rotaciones de la verificación, puestas al día con las del turno»
-// Recibe las entradas que ya tiene (objetos planos) y las rotaciones del turno (isVerifiable), cada una con sus
-// toques (touch[]._id). Se quedan las que siguen en el turno, con lo que ya se marcó, y las que recuperó la propia
-// verificación; entran las nuevas (guardadas después de abrirla). Lo mismo con los toques de cada una.
-// Devuelve { entries, added, removed }.
-export function syncEntries(entries, rotations) {
+// Recibe las entradas que ya tiene (objetos planos) y las rotaciones del turno, cada una con sus toques (touch[]) y,
+// si la da shiftRotations, cómo entra (`scope`: 'own' | 'carried', scopeOf). Se quedan las que siguen en el turno,
+// con lo que ya se marcó, y las que recuperó la propia verificación; entran las nuevas (guardadas después de abrirla).
+// Cada una lleva solo los toques de ESTE turno (touchesOfShift, con `shift` y `shiftOf`; sin `shift`, todos) y dice si
+// es heredada (`carried`). Devuelve { entries, added, removed }.
+export function syncEntries(entries, rotations, { shift = null, shiftOf = () => null } = {}) {
     const byId = new Map(rotations.map(rotation => [String(rotation._id), rotation]));
 
     //  Cada rotación, una sola vez (uniqueEntries): recoverRotation la metía dos veces hasta el 2026-11-29
@@ -143,7 +246,9 @@ export function syncEntries(entries, rotations) {
 
     const synced = [...kept, ...added].map((entry) => {
         const rotation = byId.get(String(entry.rotation));
-        return rotation ? { ...entry, touches: syncTouches(entry.touches ?? [], rotation.touch ?? []) } : entry;
+        if (!rotation) return entry;
+        const touches = shift ? touchesOfShift(rotation, shift, shiftOf) : (rotation.touch ?? []);
+        return { ...entry, carried: rotation.scope === 'carried', touches: syncTouches(entry.touches ?? [], touches) };
     });
 
     return { entries: synced, added: added.length, removed: unique.length - kept.length };
@@ -201,10 +306,11 @@ export function setEntries(verification, entries) {
 }
 
 
-// operatorRotations = «las rotaciones que anotó el operador»: las del turno menos las que recuperó la verificación
+// operatorRotations = «las rotaciones que anotó el operador»: las del turno menos las que recuperó la verificación y
+// las heredadas del turno anterior (las anotó el operador de aquel)
 export function operatorRotations(entries, rotations) {
-    const recovered = new Set(entries.filter(entry => entry.origin === 'verification').map(entry => String(entry.rotation)));
-    return rotations.filter(rotation => !recovered.has(String(rotation._id)));
+    const notHis = new Set(entries.filter(entry => entry.origin === 'verification' || entry.carried).map(entry => String(entry.rotation)));
+    return rotations.filter(rotation => !notHis.has(String(rotation._id)) && rotation.scope !== 'carried');
 }
 
 
@@ -237,15 +343,18 @@ export const checkOf = ({ status, note = '' }, userId, now = new Date()) => (sta
 
 
 // passProgress = «cuánto lleva revisado una verificación»: { checked, total }, contando rotaciones y toques. Los
-// toques de una rotación que esa verificación dice que no existe cuentan como revisados: no hay nada que mirar.
+// toques de una rotación que esa verificación dice que no existe cuentan como revisados: no hay nada que mirar. De una
+// heredada (`carried`) solo sus toques: si la rotación está en el video lo dice la verificación de su turno.
 export function passProgress(entries, pass) {
     const key = passKey(pass);
     let checked = 0;
     let total = 0;
 
     for (const entry of entries ?? []) {
-        total += 1;
-        if (entry[key]) checked += 1;
+        if (!entry.carried) {
+            total += 1;
+            if (entry[key]) checked += 1;
+        }
 
         const gone = entry[key]?.status === 'notFound';
         for (const touchEntry of entry.touches ?? []) {
@@ -301,14 +410,14 @@ function countInto(counts, origin, status) {
 }
 
 // totalsOf = «el resultado del turno»: { rotations, touches }, cada uno con emptyCounts. Los toques de una rotación
-// que no existe tampoco existen.
+// que no existe tampoco existen. Una heredada (`carried`) no es una rotación de este turno: solo cuentan sus toques.
 export function totalsOf(entries) {
     const rotations = emptyCounts();
     const touches = emptyCounts();
 
     for (const entry of entries ?? []) {
-        const status = finalCheck(entry)?.status ?? null;
-        countInto(rotations, entry.origin, status);
+        const status = entry.carried ? null : finalCheck(entry)?.status ?? null;
+        if (!entry.carried) countInto(rotations, entry.origin, status);
 
         for (const touchEntry of entry.touches ?? []) {
             countInto(touches, touchEntry.origin, status === 'notFound' ? 'notFound' : finalCheck(touchEntry)?.status ?? null);
@@ -322,13 +431,15 @@ export function totalsOf(entries) {
 
 
 // withSummary = «la verificación como la devuelve la API»: el documento y, calculado, cómo va cada verificación y
-// el resultado de ahora mismo (el guardado en `totals` es el del último cierre)
-export const withSummary = (verification) => ({
+// el resultado de ahora mismo (el guardado en `totals` es el del último cierre). `extra`, lo que se calcula fuera
+// porque necesita la base —la efectividad (effectivenessOf), que necesita el horario del local—.
+export const withSummary = (verification, extra = {}) => ({
     ...verification,
     summary: {
         first: passProgress(verification.rotations, 1),
         second: passProgress(verification.rotations, 2),
         totals: totalsOf(verification.rotations),
+        ...extra,
     },
 });
 
@@ -401,6 +512,8 @@ export function summarizeDay(rotations, verifications, people = []) {
             first: passState(verification, 1, peopleById),
             second: passState(verification, 2, peopleById),
             totals: totalsOf(verification.rotations),
+            effectiveness: verification.effectiveness ?? null,   //  la del último cierre: calcularla pide el horario
+            firstPassEffectiveness: verification.firstPassEffectiveness ?? null,   //  la de la 1, congelada al cerrar la 2
         };
     }
 
@@ -456,10 +569,14 @@ export function elapsedBetween(from, to) {
 // operador la reportó (firstAttentionDelay / cleaningDelay, la novedad). Solo entran las que pasaron del límite o
 // se reportaron. Recibe las entradas de la verificación, las rotaciones (con sus horas y sus demoras reportadas) y
 // los límites (limitsOf). Devuelve la forma de `delays` del modelo.
-export function delaysOf(entries, rotations, limits) {
+// Con el turno de la verificación (`shift`) y el reloj del local (`shiftOf`), cada demora va a la verificación del
+// turno en que empieza: la primera atención, a la de la rotación; la limpieza, a la de su Desocupa (momentShiftOf).
+// Así una heredada solo trae su limpieza nocturna, y la diurna deja la suya a la nocturna.
+export function delaysOf(entries, rotations, limits, { shift = null, shiftOf = () => null } = {}) {
     const byId = new Map(rotations.map(rotation => [String(rotation._id), rotation]));
     const limitSeconds = { attention: secondsOfClock(limits.attention), cleaning: secondsOfClock(limits.cleaning) };
     const result = { limits: { attention: limits.attention, cleaning: limits.cleaning }, attention: 0, cleaning: 0, reported: 0, items: [] };
+    const belongs = (rotation, field) => !shift || momentShiftOf(rotation, field, shiftOf) === shift;
 
     for (const entry of entries ?? []) {
         if (finalCheck(entry)?.status === 'notFound') continue;
@@ -467,9 +584,9 @@ export function delaysOf(entries, rotations, limits) {
         if (!rotation) continue;
 
         const measures = [
-            { kind: 'attention', seconds: elapsedBetween(rotation.hourOccupies, rotation.hourFirstAttention), reported: Boolean(rotation.firstAttentionDelay) },
-            { kind: 'cleaning', seconds: elapsedBetween(rotation.breakUp, rotation.tableCleaning), reported: Boolean(rotation.cleaningDelay) },
-        ];
+            belongs(rotation, 'hourOccupies') && { kind: 'attention', seconds: elapsedBetween(rotation.hourOccupies, rotation.hourFirstAttention), reported: Boolean(rotation.firstAttentionDelay) },
+            belongs(rotation, 'breakUp') && { kind: 'cleaning', seconds: elapsedBetween(rotation.breakUp, rotation.tableCleaning), reported: Boolean(rotation.cleaningDelay) },
+        ].filter(Boolean);
         for (const measure of measures) {
             const over = measure.seconds !== null && limitSeconds[measure.kind] !== null && measure.seconds > limitSeconds[measure.kind];
             if (!over && !measure.reported) continue;
@@ -479,6 +596,277 @@ export function delaysOf(entries, rotations, limits) {
         }
     }
     return result;
+}
+
+
+
+// ── LA EFECTIVIDAD DEL OPERADOR (pedido del usuario, 2026-12-05) ──────
+// «Un porcentaje de efectividad del 100 % que vaya restando con lo recuperado, toques, rotaciones y tiempos»: cuánto
+// de lo que el operador tenía que anotar en el turno lo anotó bien, sin que la verificación tuviera que arreglarlo.
+//
+// Cada cosa que tenía que anotar es un PUNTO, y cada una que la verificación arregló es un FALLO:
+//
+//   Ocupa         de cada rotación que pasó de verdad (no la que «no está en el video»)
+//   Desocupa      ídem, si se espera en este turno (abajo)
+//   Limpieza      ídem
+//   Toque         cada toque que pasó de verdad, de una rotación que pasó; aparte, el PRIMER TOQUE de cada mesa y los
+//                 OTROS (el informe los cuenta así, y juntos se confunden: pedido del usuario, 2026-12-05)
+//
+// Falla un punto si: es de algo RECUPERADO del video (el operador no lo anotó); su hora se CORRIGIÓ más de la
+// tolerancia —1 minuto en Ocupa, Desocupa y Limpieza, 30 segundos en el inicio de un toque— (sus correcciones, en el
+// historial de la verificación: de la primera hora que tuvo a la de ahora); o FALTA (una Desocupa o Limpieza esperada
+// sin hora, o que puso la verificación). Lo anotado que NO está en el video (una rotación o un toque de más) suma un
+// punto que es también fallo.
+//
+// Desocupa y Limpieza se esperan en el turno de la rotación —«si tiene 80 Ocupa debería tener 80 Desocupa, al igual
+// que la Limpieza»— salvo que la rotación «cierre en el nocturno»: su hora es del otro turno (`shiftOf`, con el horario
+// del local), o todavía no la tiene y sigue abierta en Mesas.
+//
+//     efectividad = (puntos − fallos) / puntos   (null sin puntos)
+
+// MOMENT_TOLERANCE / TOUCH_TOLERANCE = «cuánto se puede corregir una hora sin que cuente como fallo», en segundos
+export const MOMENT_TOLERANCE = 60;
+export const TOUCH_TOLERANCE = 30;
+
+// operationalSeconds = «una hora en el orden del día operativo», en segundos (la madrugada va después); null sin hora
+const operationalSeconds = (time) => {
+    const seconds = secondsOfClock(time);
+    if (seconds === null) return null;
+    return seconds < OPENS_AT * 3600 ? seconds + 24 * 3600 : seconds;
+};
+
+// correctionGap = «cuánto movió la verificación una hora»: de la que tenía (`original`) a la de ahora, en segundos
+// (sin signo); null si no tenía hora (entonces no la anotó: no es un retraso sino una falta)
+export const correctionGap = (original, current) => {
+    const before = operationalSeconds(original);
+    const after = operationalSeconds(current);
+    return before === null || after === null ? null : Math.abs(after - before);
+};
+
+// idOfRef = «el _id de algo poblado o no», como texto
+const idOfRef = (value) => String(value?._id ?? value ?? '');
+
+// CORRECTED_FIELDS = «qué hora de la rotación corrige cada acción del historial»: 'correctOccupies' → 'hourOccupies'…
+const CORRECTED_FIELDS = Object.fromEntries(Object.entries(MOMENT_ACTIONS).map(([field, action]) => [action, field]));
+
+// touchStartOf = «la hora de inicio de un toque como la dice el historial»: '12:57:49–12:58:31' → '12:57:49';
+// 'sin hora' → ''
+const touchStartOf = (span) => {
+    const start = String(span ?? '').split('–')[0];
+    return secondsOfClock(start) === null ? '' : start;
+};
+
+// originalTimes = «la primera hora que tuvo cada cosa corregida»: lo que había antes de la PRIMERA corrección de la
+// verificación. Un Map: '<_id rotación>:<campo>' → hora, y '<_id toque>:touch' → la hora de inicio del toque.
+export function originalTimes(history) {
+    const originals = new Map();
+    const keep = (key, time) => { if (!originals.has(key)) originals.set(key, time); };
+    for (const line of history ?? []) {
+        const field = CORRECTED_FIELDS[line.action];
+        if (field && line.rotation) keep(`${idOfRef(line.rotation)}:${field}`, line.from ?? '');
+        if (line.action === 'correctTouchTime' && line.touch) keep(`${idOfRef(line.touch)}:touch`, touchStartOf(line.from));
+    }
+    return originals;
+}
+
+// emptyMoment = «cómo le fue a un tipo de momento»: cuántos se esperaban, cuántos bien, y por qué falló cada uno que no
+const emptyMoment = () => ({ expected: 0, ok: 0, recovered: 0, missing: 0, late: 0, otherShift: 0 });
+
+// firstTouchIdOf = «cuál es el PRIMER TOQUE de la mesa»: el de inicio más temprano en el orden del día operativo, de
+// los que pasaron de verdad (el mismo que cuenta el informe: rankTouches en Client365); '' si ninguno tiene hora
+const firstTouchIdOf = (touches) => {
+    let firstId = '';
+    let earliest = Infinity;
+    for (const touch of touches) {
+        const seconds = operationalSeconds(touch?.hourTouch);
+        if (seconds !== null && seconds < earliest) { earliest = seconds; firstId = idOfRef(touch); }
+    }
+    return firstId;
+};
+
+// rotationOfEntry = «la rotación de verdad de una entrada»: la de `rotations`, o la entrada poblada; null si no hay
+const rotationOfEntry = (entry, byId) => byId.get(idOfRef(entry.rotation))
+    ?? (entry.rotation && typeof entry.rotation === 'object' ? entry.rotation : null);
+
+// timeFailureFrom = «por qué falla una hora, según unas correcciones» (`originals`, de originalTimes): la corrección
+// partió de una hora vacía (la puso quien corrigió: faltaba), o la movió más de la tolerancia; null si bien. Sin
+// corrección, una hora vacía falla solo si `blankFails` (la del operador: no la anotó y nadie se la puso).
+const timeFailureFrom = (originals, blankFails) => (key, current, tolerance) => {
+    if (!originals.has(key)) return blankFails && !current ? 'missing' : null;
+    const original = originals.get(key);
+    if (!original) return 'missing';
+    return (correctionGap(original, current) ?? 0) > tolerance ? 'late' : null;
+};
+
+// scorerOf = «lo que comparten las dos efectividades» (la del operador y la de la verificación 1), del turno `shift`:
+//   judge(buckets, failure)   un punto en su grupo (o en varios: un toque va en `touches` y en el de su rango), bien
+//                             o con el motivo por el que falla
+//   addExtra(kind)            uno de más ('rotations' | 'touches'): un punto que es también fallo
+//   momentsOf(rotation, carried) [campo, grupo] de las horas que se piden de la rotación en este turno (arriba, la regla)
+//   touchesOf(entry, rotation) cada toque de la entrada: { touchEntry, touchId, touch, buckets }
+//   finish()                  el resultado, con su porcentaje
+function scorerOf(shift, shiftOf) {
+    const result = {
+        percent: null, points: 0, faults: 0,
+        occupies: emptyMoment(), breakUp: emptyMoment(), cleaning: emptyMoment(),
+        touches: emptyMoment(), firstTouches: emptyMoment(), otherTouches: emptyMoment(),
+        extra: { rotations: 0, touches: 0 },
+    };
+    const judge = (buckets, failure) => {
+        result.points += 1;
+        if (failure) result.faults += 1;
+        for (const bucket of [buckets].flat()) {
+            bucket.expected += 1;
+            if (failure) bucket[failure] += 1; else bucket.ok += 1;
+        }
+    };
+    const addExtra = (kind) => { result.extra[kind] += 1; result.points += 1; result.faults += 1; };
+    //  Una heredada (carried) no pide su Ocupa, que es del turno anterior, ni una Desocupa o Limpieza vacía: esas las
+    //  pide la verificación de su turno. Solo las horas suyas que caen en este.
+    const momentsOf = (rotation, carried = false) => {
+        const moments = carried ? [] : [['hourOccupies', result.occupies]];
+        for (const [field, bucket] of [['breakUp', result.breakUp], ['tableCleaning', result.cleaning]]) {
+            const time = rotation[field] ?? '';
+            //  Cierra en el otro turno (su hora es de allí), o sigue abierta en Mesas sin ella: aquí no se espera
+            const timeShift = time ? shiftOf(time) : null;
+            if (timeShift && timeShift !== shift) { bucket.otherShift += 1; continue; }
+            if (!time && (rotation.status === 'open' || carried)) continue;
+            moments.push([field, bucket]);
+        }
+        return moments;
+    };
+    const touchesOf = (entry, rotation) => {
+        const touchById = new Map((rotation.touch ?? []).map(touch => [idOfRef(touch), touch]));
+        const standing = (entry.touches ?? []).filter(touchEntry => finalCheck(touchEntry)?.status !== 'notFound');
+        //  En una heredada, si la mesa ya tuvo toques en el turno anterior (los que no están aquí), su primer toque
+        //  fue de allí: los de este turno son todos «otros»
+        const inEntry = new Set((entry.touches ?? []).map(touchEntry => idOfRef(touchEntry.touch)));
+        const earlier = entry.carried && (rotation.touch ?? []).some(touch => !inEntry.has(idOfRef(touch)));
+        const firstTouchId = earlier ? '' : firstTouchIdOf(standing.map(touchEntry => touchById.get(idOfRef(touchEntry.touch))).filter(Boolean));
+        return (entry.touches ?? []).map((touchEntry) => {
+            const touchId = idOfRef(touchEntry.touch);
+            const rank = touchId === firstTouchId ? result.firstTouches : result.otherTouches;
+            return { touchEntry, touchId, touch: touchById.get(touchId) ?? null, buckets: [result.touches, rank] };
+        });
+    };
+    const finish = () => {
+        result.percent = result.points > 0 ? Math.round(((result.points - result.faults) / result.points) * 1000) / 10 : null;
+        return result;
+    };
+    return { judge, addExtra, momentsOf, touchesOf, finish };
+}
+
+/*  effectivenessOf = «la efectividad del operador en el turno» (arriba, la regla)
+ *
+ *  @param {Array}    entries    las rotaciones de la verificación (RotationEntry), con sus marcas y sus toques
+ *  @param {Array}    rotations  las rotaciones de verdad (o las entradas pobladas), con hourOccupies, breakUp,
+ *                               tableCleaning, status y touch[{ _id, hourTouch }]
+ *  @param {Array}    history    el historial de la verificación (sus correcciones)
+ *  @param {string}   shift      el turno de la verificación, 'day' | 'night'
+ *  @param {function} shiftOf    (hora) → 'day' | 'night' | null: el turno de una hora del local ese día
+ *  @returns {{ percent, points, faults, occupies, breakUp, cleaning, touches, firstTouches, otherTouches,
+ *             extra: { rotations, touches } }}   touches = firstTouches + otherTouches
+ */
+export function effectivenessOf({ entries, rotations, history, shift, shiftOf = () => null }) {
+    const byId = new Map((rotations ?? []).map(rotation => [idOfRef(rotation), rotation]));
+    const timeFailure = timeFailureFrom(originalTimes(history), true);
+    const { judge, addExtra, momentsOf, touchesOf, finish } = scorerOf(shift, shiftOf);
+
+    for (const entry of entries ?? []) {
+        const rotation = rotationOfEntry(entry, byId);
+        if (!rotation) continue;
+        const rotationId = idOfRef(entry.rotation);
+        const recovered = entry.origin === 'verification';
+
+        //  Lo que anotó y no está en el video: un punto de más, y un fallo. Lo recuperado y luego quitado no cuenta.
+        if (finalCheck(entry)?.status === 'notFound') {
+            if (!recovered) addExtra('rotations');
+            continue;
+        }
+
+        for (const [field, bucket] of momentsOf(rotation, entry.carried)) {
+            judge(bucket, recovered ? 'recovered' : timeFailure(`${rotationId}:${field}`, rotation[field] ?? '', MOMENT_TOLERANCE));
+        }
+
+        for (const { touchEntry, touchId, touch, buckets } of touchesOf(entry, rotation)) {
+            const touchRecovered = touchEntry.origin === 'verification';
+            if (finalCheck(touchEntry)?.status === 'notFound') {
+                if (!touchRecovered) addExtra('touches');
+                continue;
+            }
+            judge(buckets, recovered || touchRecovered ? 'recovered' : timeFailure(`${touchId}:touch`, touch?.hourTouch ?? '', TOUCH_TOLERANCE));
+        }
+    }
+
+    return finish();
+}
+
+
+// ── LA EFECTIVIDAD DE LA VERIFICACIÓN 1 (pedido del usuario, 2026-12-05) ─
+// «En la segunda verificación se evalúa si la primera verificación se hizo de manera correcta»: la 2 hace con la 1 lo
+// mismo que la 1 con el operador. De lo que pasó de verdad (lo que queda después de la 2), cuánto dejó bien la 1 sin
+// que la 2 tuviera que arreglarlo. Mismos puntos (Ocupa, Desocupa y Limpieza que se piden, y cada toque) y mismas
+// tolerancias; los fallos son lo que arregló la 2:
+//
+//   se le escapó (recovered)   la 2 lo recuperó del video, o lo devolvió: la 1 dijo que no estaba y sí está
+//   sin hora (missing)         la 2 le puso una hora que faltaba
+//   corregido (late)           la 2 le movió la hora más de la tolerancia (desde la que dejó la 1)
+//   de más (extra)             la 1 lo dio por bueno (lo confirmó o lo recuperó) y la 2 dice que no está en el video
+//
+// Lo que la 1 no llegó a mirar (sin su marca: nació en Mesas después de cerrarla) no cuenta. Mientras la 2 no ha
+// tocado nada, todo lo de la 1 queda en pie: el 100 %, que no dice nada todavía (el panel lo enseña como pendiente).
+
+/*  firstPassEffectivenessOf = «la efectividad de la verificación 1, según la 2»: los mismos parámetros y la misma forma
+ *  que effectivenessOf
+ */
+export function firstPassEffectivenessOf({ entries, rotations, history, shift, shiftOf = () => null }) {
+    const byId = new Map((rotations ?? []).map(rotation => [idOfRef(rotation), rotation]));
+    const secondHistory = (history ?? []).filter(line => Number(line.pass) === 2);
+    const timeFailure = timeFailureFrom(originalTimes(secondHistory), false);
+    const { judge, addExtra, momentsOf, touchesOf, finish } = scorerOf(shift, shiftOf);
+    //  addedBySecond = «lo recuperó la 2»: lo añadió una verificación y no tiene marca de la 1
+    const addedBySecond = (item) => item.origin === 'verification' && !item.first;
+
+    for (const entry of entries ?? []) {
+        const rotation = rotationOfEntry(entry, byId);
+        if (!rotation) continue;
+        const rotationId = idOfRef(entry.rotation);
+        //  Una heredada no lleva marca de la rotación (es del turno anterior): cuenta lo suyo si la 1 miró alguno de sus
+        //  toques; sus horas nocturnas, entonces, también eran suyas
+        const seenByFirst = entry.carried
+            ? (entry.touches ?? []).some(touchEntry => touchEntry.first)
+            : Boolean(entry.first?.status) || addedBySecond(entry);
+        const firstStatus = entry.carried ? 'confirmed' : entry.first?.status ?? null;
+
+        if (!entry.carried) {
+            if (!seenByFirst) continue;
+            if (finalCheck(entry)?.status === 'notFound') {
+                if (firstStatus === 'confirmed') addExtra('rotations');
+                continue;
+            }
+        }
+
+        const rotationMissed = !entry.carried && (addedBySecond(entry) || firstStatus === 'notFound');
+        if (seenByFirst) {
+            for (const [field, bucket] of momentsOf(rotation, entry.carried)) {
+                judge(bucket, rotationMissed ? 'recovered' : timeFailure(`${rotationId}:${field}`, rotation[field] ?? '', MOMENT_TOLERANCE));
+            }
+        }
+
+        for (const { touchEntry, touchId, touch, buckets } of touchesOf(entry, rotation)) {
+            //  Los toques de una mesa que la 1 quitó también los quitó ella, aunque no los marcara uno a uno
+            const touchFirst = rotationMissed ? 'notFound' : (touchEntry.first?.status ?? null);
+            if (!touchFirst && !addedBySecond(touchEntry)) continue;
+            if (finalCheck(touchEntry)?.status === 'notFound') {
+                if (touchFirst === 'confirmed') addExtra('touches');
+                continue;
+            }
+            const touchMissed = addedBySecond(touchEntry) || touchFirst === 'notFound';
+            judge(buckets, touchMissed ? 'recovered' : timeFailure(`${touchId}:touch`, touch?.hourTouch ?? '', TOUCH_TOLERANCE));
+        }
+    }
+
+    return finish();
 }
 
 
@@ -497,8 +885,10 @@ export const PEOPLE = [
     { path: 'secondVerifier', select: 'name surName img' },
     {
         path: 'rotations.rotation',
-        select: 'tableNumber hourOccupies hourFirstAttention breakUp tableCleaning shift takeOut recovered status date touch createdBy firstAttentionDelay cleaningDelay',
-        populate: { path: 'createdBy', select: 'name surName' },
+        select: 'tableNumber hourOccupies hourFirstAttention breakUp tableCleaning shift takeOut recovered status closedAt date touch createdBy updatedBy firstAttentionDelay cleaningDelay',
+        //  Quién la creó y quién la tocó por última vez (quien la siguió llevando), con su foto: la tarjeta de la
+        //  verificación los enseña (pedido del usuario, 2026-12-05)
+        populate: [{ path: 'createdBy', select: 'name surName img' }, { path: 'updatedBy', select: 'name surName img' }],
     },
     { path: 'rotations.first.checkedBy', select: CHECKER },
     { path: 'rotations.second.checkedBy', select: CHECKER },
@@ -559,6 +949,7 @@ export function marksOf(verification, rotations, people) {
             rotation: idOf(entry.rotation),
             clientId: rotation?.clientId ?? '',
             origin: entry.origin ?? 'operator',
+            carried: Boolean(entry.carried),
             first: markOf(entry.first, 1, personOf),
             second: markOf(entry.second, 2, personOf),
             touches: (entry.touches ?? [])
@@ -580,6 +971,32 @@ export function marksOf(verification, rotations, people) {
         shift: verification.shift ?? null,
         rotations: marked.filter(hasMark),
     };
+}
+
+// mergeCarriedMarks = «las marcas de los dos turnos de un día, con cada rotación una sola vez»
+// Una rotación que pasa a la noche está en las dos verificaciones: en la de su turno con su marca y sus toques, y en
+// la nocturna, heredada, con sus toques nocturnos. Mesas guarda una entrada por rotación y la última que llega pisa a
+// la otra: la heredada, sin marca de la rotación, le quitaba la del diurno. Aquí sus toques pasan a la entrada de la
+// verificación de su turno (si allí está), y la heredada sale de la nocturna. Recibe y devuelve las de marksOf; no
+// cambia las que recibe.
+export function mergeCarriedMarks(payloads) {
+    const ownerOf = new Map();
+    const copies = (payloads ?? []).map(payload => ({ ...payload, rotations: payload.rotations.map(item => ({ ...item, touches: [...item.touches] })) }));
+    for (const payload of copies) {
+        for (const item of payload.rotations) {
+            if (!item.carried) ownerOf.set(`${payload.establishment}|${payload.day}|${item.rotation}`, item);
+        }
+    }
+    return copies.map(payload => ({
+        ...payload,
+        rotations: payload.rotations.filter((item) => {
+            if (!item.carried) return true;
+            const owner = ownerOf.get(`${payload.establishment}|${payload.day}|${item.rotation}`);
+            if (!owner) return true;
+            owner.touches.push(...item.touches);
+            return false;
+        }),
+    }));
 }
 
 

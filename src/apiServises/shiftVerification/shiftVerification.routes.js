@@ -51,9 +51,13 @@ const routerShiftVerification = express.Router();
 //   PUT  /shift-verification/id=<_id>/rotation=<_id>                    body: { pass, tableNumber }
 //   PUT  /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>        body: { pass, ref, name }
 //   PUT  /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>/time   body: { pass, hourTouch, hourTouchFinish? }
+//   PUT  /shift-verification/id=<_id>/rotation=<_id>/time                body: { pass, field, value }
 //        Las correcciones del verificador (pedido del usuario): el número de mesa de una rotación, el gerente de un
-//        toque y sus horas. Se guardan en la rotación de verdad (con su línea en `changes`, y el aviso a Registros y,
-//        si sigue abierta, a Mesas) y dejan su línea en el historial: correctTable, correctManager, correctTouchTime.
+//        toque y sus horas, y la hora de Ocupa, Desocupa o Limpieza (field: hourOccupies | breakUp | tableCleaning;
+//        en orden entre ellas, y una Ocupa que se lleve la rotación al otro turno es 409). Se guardan en la rotación
+//        de verdad (con su línea en `changes`, y el aviso a Registros y, si sigue abierta, a Mesas) y dejan su línea
+//        en el historial, con el antes y el después: correctTable, correctManager, correctTouchTime,
+//        correctOccupies, correctBreakUp, correctCleaning.
 //
 //   PUT  /shift-verification/id=<_id>/close     body: { pass }
 //        Cierra esa verificación: tiene que estar todo marcado. Quien la cierra queda como su verificador.
@@ -90,6 +94,8 @@ routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation=:rot
 routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId`, extendSession, validateSession, asyncHandler(controller.correctTable));
 routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch=:touchId`, extendSession, validateSession, asyncHandler(controller.correctManager));
 routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch=:touchId/time`, extendSession, validateSession, asyncHandler(controller.correctTouchTime));
+// … y las horas de Ocupa, Desocupa y Limpieza de una rotación (pedido del usuario, 2026-12-05)
+routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/time`, extendSession, validateSession, asyncHandler(controller.correctMomentTime));
 
 routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/close`, extendSession, validateSession, asyncHandler(controller.closeVerification));
 

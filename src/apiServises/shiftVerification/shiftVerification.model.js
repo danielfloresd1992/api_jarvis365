@@ -49,9 +49,13 @@ const TouchEntry = new Schema({
 
 
 // ── UNA ROTACIÓN DEL TURNO, con lo que dijo cada verificación y sus toques ──
+// `carried`: la rotación es del turno anterior y sigue en este (pedido del usuario, 2026-12-06: una mesa sentada a
+// las 16:55 con la Desocupa a las 17:16): aquí solo se verifican sus toques y sus horas de este turno, y no lleva
+// marca propia (first/second se quedan en null). La pone la puesta al día (syncEntries).
 const RotationEntry = new Schema({
     rotation: { type: Schema.Types.ObjectId, ref: 'Rotation', required: true },
     origin:   { type: String, enum: ORIGINS, default: 'operator' },
+    carried:  { type: Boolean, default: false },
     first:    { type: Check, default: null },
     second:   { type: Check, default: null },
     touches:  { type: [TouchEntry], default: [] },
@@ -151,6 +155,14 @@ const ShiftVerification = new Schema({
 
     // Las demoras del turno, del último cierre; null hasta que se cierra la primera
     delays: { type: Delays, default: null },
+
+    // La efectividad del operador (effectivenessOf, en shiftVerification.lib.js), del último cierre; null hasta que
+    // se cierra la primera. Libre (Mixed): es un desglose que se lee, no se consulta.
+    effectiveness: { type: Schema.Types.Mixed, default: null },
+
+    // La efectividad de la verificación 1 según la 2 (firstPassEffectivenessOf), congelada al cerrar la 2; null hasta
+    // entonces. Misma forma que `effectiveness`.
+    firstPassEffectiveness: { type: Schema.Types.Mixed, default: null },
 
     // Quién hizo qué y cuándo, del más viejo al más nuevo
     history: { type: [HistoryEntry], default: [] },
