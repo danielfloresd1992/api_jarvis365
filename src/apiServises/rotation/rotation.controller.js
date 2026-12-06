@@ -5,7 +5,7 @@ import { rotationValidate, rotationQueryValidate, rotationTargetValidate, syncVa
 import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, operationalDaysOf, syncOutcome, applySync, summaryOfRotations, removalProblem, stampServerChange, targetOf, mergedEntryOf, lockOf, editProblem, holdVerified, requestDevice, PEOPLE } from './rotation.lib.js';
 import { emitRotation, emitRotationSync, emitRotationRemoved, notifyOpen } from './rotation.socket.js';
 import ShiftVerificationModel from '../shiftVerification/shiftVerification.model.js';
-import { decideShifts } from './rotationShift.service.js';
+import { decideServerFields, verificationsOf } from './touchRank.service.js';
 import { operationalDateOf } from '../dvrFailure/dvrFailure.lib.js';
 import { allowedLocalIds, canSeeLocalId, forbidden } from '../access/access.middleware.js';
 
@@ -21,10 +21,11 @@ const OPTIONS = { abortEarly: false, stripUnknown: true };
 
 // lockFor = «lo que la verificación de turno dejó fijo en esta rotación» (lockOf), abierta o guardada: su mesa y su
 // Ocupa si la marcó, y los toques que marcó (pedido del usuario, 2026-11-29). Con todas las verificaciones que la
-// tengan: una que pasa a la noche está también, heredada, en la nocturna (mergedEntryOf).
-const lockFor = async (rotation) => {
-    const verifications = await ShiftVerificationModel.find({ 'rotations.rotation': rotation._id }).select('rotations').lean();
-    return lockOf(mergedEntryOf(verifications, rotation._id));
+// tengan: una que pasa a la noche está también, heredada, en la nocturna (mergedEntryOf). Con las verificaciones, si
+// quien llama ya las trajo (verificationsOf).
+const lockFor = async (rotation, verifications = null) => {
+    const found = verifications ?? await verificationsOf(rotation._id);
+    return lockOf(mergedEntryOf(found, rotation._id));
 };
 
 // REMOVED_MESSAGE = «por qué no se sube ni se guarda una rotación eliminada» (410), dicho al operador del otro equipo
@@ -44,11 +45,13 @@ const refuse = async (res, problem, rotation) => {
 };
 
 
-// decideShift = «poner en la rotación, y en sus toques, el turno que decide el servidor» (pedido del usuario,
-// 2026-12-05): diurno o nocturno según la hora de Ocupa —y la de cada toque— y el cambio de turno del horario de su
-// local, normal o de invierno (decideShifts, en rotationShift.service.js). Devuelve true si Mesas pensaba otro turno
-// para la rotación o para alguno de sus toques: entonces tiene que recibir la del servidor (`held`).
-const decideShift = decideShifts;
+// decideShift = «poner en la rotación, y en sus toques, lo que decide el servidor» (decideServerFields, en
+// touchRank.service.js): el turno (pedido del usuario, 2026-12-05) —diurno o nocturno según la hora de Ocupa, y la de
+// cada toque, y el cambio de turno del horario de su local, normal o de invierno— y, desde el 2026-12-06, si cada toque
+// es el PRIMERO de la rotación o es otro, con lo que diga su verificación (`verifications`, si ya se trajeron).
+// Devuelve true si Mesas pensaba otro turno para la rotación o para alguno de sus toques: entonces tiene que recibir la
+// del servidor (`held`).
+const decideShift = decideServerFields;
 
 
 // syncContext = «lo que pone el servidor al guardar o subir una rotación de Mesas»: quién, su día operativo y, por si
@@ -250,10 +253,12 @@ controller.syncRotation = async (req, res) => {
     }
 
     const rotation = existing;
-    const { incoming: kept, held } = holdVerified(rotation, incoming, await lockFor(rotation));
+    const verifications = await verificationsOf(rotation._id);
+    const { incoming: kept, held } = holdVerified(rotation, incoming, await lockFor(rotation, verifications));
     applySync(rotation, kept, syncContext(kept, req.session.userId));
-    //  El turno lo decide el servidor: si Mesas mandó otro, recibe la del servidor (held), como con lo verificado
-    const shiftDecided = await decideShift(rotation);
+    //  El turno lo decide el servidor: si Mesas mandó otro, recibe la del servidor (held), como con lo verificado. El
+    //  primer toque también, con las mismas verificaciones
+    const shiftDecided = await decideShift(rotation, verifications);
     await rotation.save();
 
     //  En vivo, sin esperar: a Mesas y a las verificaciones, y a Registros si se acaba de cerrar
@@ -406,6 +411,7 @@ controller.removeTouch = async (req, res) => {
     if (problem) return refuse(res, problem, rotation);
 
     removeTouchFrom(rotation, id, req.session.userId);
+    await decideShift(rotation);   //  si se quitó el primer toque, el siguiente pasa a serlo
     const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
     emitRotation('put', rotation);

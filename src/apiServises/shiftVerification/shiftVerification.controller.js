@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import nameApi from '../../libs/name_api.js';
 import ShiftVerificationModel from './shiftVerification.model.js';
 import RotationModel from '../rotation/rotation.model.js';
 import LocalModel from '../local/local.model.js';
@@ -7,6 +9,7 @@ import UserModel from '../user/user.model.js';
 import { dayToDate } from '../rotation/rotation.schema.js';
 import { addTouchTo, applyEdit, correctTouchManager, correctTouchTime, stampServerChange } from '../rotation/rotation.lib.js';
 import { decideShifts, shiftContextOf } from '../rotation/rotationShift.service.js';
+import { decideServerFields, refreshTouchRanks } from '../rotation/touchRank.service.js';
 import { emitRotation, notifyOpen } from '../rotation/rotation.socket.js';
 import { guardDecision, PEOPLE as SESSION_PEOPLE } from '../verificationSession/verificationSession.lib.js';
 import { emitSession, emitVerificationSync } from '../verificationSession/verificationSession.socket.js';
@@ -23,6 +26,7 @@ import {
     passProblem, closeProblem, totalsOf, withSummary, summarizeDay, operationalInstant, dayKeyOf, PEOPLE,
     historyEntry, limitsOf, delaysOf, commentProblem, commentOf, commentOwnerProblem, checkersOf, marksOf,
     effectivenessOf, firstPassEffectivenessOf, scopeOf, carriedProblem, mergeCarriedMarks,
+    PHOTO_REQUIRED_MESSAGE, touchPhotoOf,
 } from './shiftVerification.lib.js';
 
 
@@ -291,6 +295,12 @@ controller.check = async (req, res) => {
     }));
 
     await verification.save();
+
+    //  Con la marca, el primer toque se reafirma (pedido del usuario, 2026-12-06): si la verificación dice que el primero
+    //  no está en el video, el siguiente pasa a serlo; si lo devuelve, vuelve a ser el primero (touchRank.lib.js)
+    const reranked = await refreshTouchRanks(body.rotation);
+    if (reranked) emitRotation('put', reranked);
+
     emitVerificationSync(verification._id, body.pass);
     announceMarks(verification);
     return respond(res, 200, verification);
@@ -359,13 +369,32 @@ controller.recoverRotation = async (req, res) => {
 
 
 
+// publicApi = «la dirección pública de la API, con su prefijo»: de donde se sirven sus imágenes, como las de las
+// novedades (multimedia/routes.index.ts)
+const publicApi = () => `${process.env.NODE_ENV === 'development' ? 'https://amazona365.ddns.net:3006' : 'https://amazona365.ddns.net'}${nameApi}`;
+
+// dropPhotoIfRefused = «si el toque no se recupera, la foto subida sobra»: multer la deja en el disco antes de que se
+// mire nada, así que cualquier respuesta que no sea un éxito (400, 404, 409, 423…) la borra, para no dejar huérfanas
+const dropPhotoIfRefused = (req, res) => {
+    const path = req.file?.path;
+    if (!path) return;
+    res.on('finish', () => {
+        if (res.statusCode >= 300) fs.promises.unlink(path).catch(() => undefined);
+    });
+};
+
+
 // POST /shift-verification/id=:id/rotation=:rotationId/touch — un toque que el operador no anotó
 // Se apunta en la rotación (addTouchTo, de rotation.lib.js: queda en su lista de cambios), recuperado, y entra en la
 // verificación con origin 'verification', ya marcado como en el video. 409 si esa verificación dice que la rotación
 // no existe. Queda en el historial. Responde 201 con la verificación entera.
+// Llega en multipart con la FOTO DE LA VERIFICACIÓN (campo `photo`, pedido del usuario, 2026-12-06): la captura del
+// video que muestra el toque. Es obligatoria —sin ella, 400— y se guarda en el propio toque (Touch.photo).
 controller.recoverTouch = async (req, res) => {
 
+    dropPhotoIfRefused(req, res);
     if (!req.session?.userId) return unauthorized(res, 'recuperar un toque');
+    if (!req.file) return res.status(400).json({ status: 400, error: 'Bad request', message: PHOTO_REQUIRED_MESSAGE });
 
     const body = await recoveredTouchValidate.validate(req.body, OPTIONS);
     const rotationId = await rotationIdValidate.validate(req.params.rotationId);
@@ -390,7 +419,8 @@ controller.recoverTouch = async (req, res) => {
     const now = new Date();
     const { pass, ...touch } = body;
     const added = await addTouchTo(rotation, { ...touch, recovered: true, createdAt: now }, req.session.userId);
-    await decideShifts(rotation);   //  el turno del toque recuperado, por su hora (rotationShift.service.js)
+    added.photo = touchPhotoOf(req.file, { pass, userId: req.session.userId, now, baseUrl: publicApi() });
+    await decideServerFields(rotation);   //  el turno del toque recuperado, por su hora, y si es el primer toque (touchRank.service.js)
     const open = stampServerChange(rotation, req.session.userId, now);
     await rotation.save();
     if (open) notifyOpen(rotation);
@@ -454,7 +484,7 @@ const correctionContext = async (req, res, pass, rotationId, touchId = null) => 
 // abierta, a Mesas) y la línea del historial (action: 'correctTable' | 'correctManager' | 'correctTouchTime')
 const saveCorrection = async ({ action, verification, rotation, pass, userId, touch = null, from, to, note }) => {
     const now = new Date();
-    await decideShifts(rotation);   //  una hora corregida —la de un toque o la Ocupa— puede cambiar su turno
+    await decideServerFields(rotation);   //  una hora corregida —la de un toque o la Ocupa— puede cambiar su turno, y cuál es el primer toque
     const open = stampServerChange(rotation, userId, now);
     await rotation.save();
     emitRotation('put', rotation);

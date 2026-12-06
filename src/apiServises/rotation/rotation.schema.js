@@ -28,6 +28,10 @@ export const MAX_RANGE_DAYS = 62;
 // ya importa de este archivo: al revés sería un import circular.
 export const SHIFTS = ['day', 'night'];
 
+// TOUCH_RANKS = «lo que es un toque en su rotación»: el primer toque ('first') o uno de los otros ('other'). Lo decide
+// el servidor (touchRank.lib.js); vive aquí por lo mismo que SHIFTS.
+export const TOUCH_RANKS = ['first', 'other'];
+
 // ROTATION_STATUSES = «dónde está una rotación»: 'open', todavía en Mesas de Jarvis-express365, que la va subiendo
 // mientras se trabaja; 'closed', guardada con el disquete, la de «Registros». Vive aquí por lo mismo que SHIFTS.
 export const ROTATION_STATUSES = ['open', 'closed'];

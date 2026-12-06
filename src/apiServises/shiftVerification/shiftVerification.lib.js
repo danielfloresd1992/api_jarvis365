@@ -366,6 +366,27 @@ export function passProgress(entries, pass) {
 }
 
 
+// ── LA FOTO DE LA VERIFICACIÓN (pedido del usuario, 2026-12-06) ──
+// Recuperar un toque pide la captura del video que lo muestra: sin ella, 400 con PHOTO_REQUIRED_MESSAGE. Se guarda en
+// el propio toque (Touch.photo, en rotation.model.js).
+
+export const PHOTO_REQUIRED_MESSAGE = 'Falta la foto de la verificación: la captura del video que muestra el toque';
+
+// touchPhotoOf = «la foto de la verificación, como se guarda en el toque», a partir del archivo que dejó multer
+// ({ filename }). `baseUrl` = la dirección pública de la API con su prefijo: la foto se sirve como las imágenes de las
+// novedades (GET /novelty/img=<archivo>). null sin archivo.
+export function touchPhotoOf(file, { pass, userId = null, now = new Date(), baseUrl = '' }) {
+    if (!file?.filename) return null;
+    return {
+        url: `${baseUrl}/novelty/img=${encodeURIComponent(file.filename)}`,
+        filename: file.filename,
+        pass,
+        uploadedBy: userId,
+        uploadedAt: now,
+    };
+}
+
+
 // passProblem = «por qué no se puede marcar en esa verificación», o null. La segunda revisa lo que dejó la
 // primera: empieza cuando la primera se cierra. Una verificación cerrada ya no cambia.
 export function passProblem(verification, pass) {
@@ -628,8 +649,9 @@ export function delaysOf(entries, rotations, limits, { shift = null, shiftOf = (
 export const MOMENT_TOLERANCE = 60;
 export const TOUCH_TOLERANCE = 30;
 
-// operationalSeconds = «una hora en el orden del día operativo», en segundos (la madrugada va después); null sin hora
-const operationalSeconds = (time) => {
+// operationalSeconds = «una hora en el orden del día operativo», en segundos (la madrugada va después); null sin hora.
+// También decide el primer toque de cada rotación (touchRank.lib.js)
+export const operationalSeconds = (time) => {
     const seconds = secondsOfClock(time);
     if (seconds === null) return null;
     return seconds < OPENS_AT * 3600 ? seconds + 24 * 3600 : seconds;

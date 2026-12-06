@@ -141,6 +141,36 @@ const uploadFileProfile: Multer = multer({
 
 
 
+// ── La foto de la verificación (pedido del usuario, 2026-12-06) ──
+// La captura del video con la que el verificador recupera un toque que el operador no anotó: es obligatoria. Va a la
+// misma carpeta que las imágenes de las novedades, con su propio prefijo, y se sirve por la misma ruta
+// (GET /novelty/img=<archivo>). Solo imágenes, una por petición, hasta 10 MB. El nombre lleva además un número al azar:
+// dos verificadores pueden subir la suya en el mismo milisegundo.
+const VERIFICATION_PHOTO_FORMATS = ['png', 'jpg', 'jpeg', 'webp'];
+const VERIFICATION_PHOTO_MAX_MB = 10;
+
+const uploadVerificationPhoto: Multer = multer({
+    storage: diskStorage({
+        destination: (req: Request, file: Express.Multer.File, cb: DestinationCallback) => {
+            cb(null, dirPathImageNovelty);
+        },
+        filename: (req: Request, file: Express.Multer.File, cb: FileNameCallback) => {
+            const ext = file.mimetype.toLowerCase().split('/')[1];
+            cb(null, `verification_${Date.now()}_${Math.round(Math.random() * 1e6)}.${ext}`);
+        }
+    }),
+    fileFilter: (req: Request, file: Express.Multer.File, callback: FileFilterCallback) => {
+        const ext = file.mimetype.toLowerCase().split('/')[1];
+        if (!file.mimetype.startsWith('image/') || !VERIFICATION_PHOTO_FORMATS.includes(ext)) {
+            return callback(new Error('La foto de la verificación tiene que ser una imagen PNG, JPG o WEBP'));
+        }
+        callback(null, true);
+    },
+    limits: { fileSize: VERIFICATION_PHOTO_MAX_MB * 1024 * 1024, files: 1 }
+});
+
+
+
 // ── Archivos del chat: imágenes, video, PDF y documentos (hasta 100 MB) ──
 const CHAT_ALLOWED_MIME_PREFIXES = [
     'image/',
@@ -190,5 +220,7 @@ export {
     userMultimedia,
     uploadFileProfile,
     uploadChatFile,
-    dirPathChat
+    dirPathChat,
+    uploadVerificationPhoto,
+    VERIFICATION_PHOTO_MAX_MB
 };

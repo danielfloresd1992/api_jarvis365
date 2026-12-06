@@ -173,10 +173,21 @@ export function syncOutcome(existing, incoming) {
 // clientId. Sin esto, cada subida reemplazaba la lista y Mongo les daba un _id nuevo: la verificación de turno, que
 // marca cada toque por su _id, perdía sus marcas con cada cambio en Mesas. Lo que no tiene clientId, o es nuevo,
 // sale sin _id y Mongo le da uno.
+// También conserva la foto de la verificación de un toque recuperado (`photo`, pedido del usuario, 2026-12-06): la pone
+// solo el servidor y Mesas no la sube, así que sin esto la primera subida después de recuperarlo la borraba.
 export function keepIds(current, incoming) {
-    const idOf = new Map((current ?? []).filter(item => item?.clientId && item?._id).map(item => [String(item.clientId), item._id]));
-    return incoming.map(item => (item?.clientId && idOf.has(String(item.clientId)) ? { ...item, _id: idOf.get(String(item.clientId)) } : item));
+    const storedOf = new Map((current ?? []).filter(item => item?.clientId && item?._id).map(item => [String(item.clientId), item]));
+    return incoming.map((item) => {
+        const stored = item?.clientId ? storedOf.get(String(item.clientId)) : null;
+        if (!stored) return item;
+        const photo = stored.photo && !item.photo ? plainPhoto(stored.photo) : null;
+        return photo ? { ...item, _id: stored._id, photo } : { ...item, _id: stored._id };
+    });
 }
+
+// plainPhoto = «la foto de un toque, en objeto plano»: la de un subdocumento de Mongoose no se puede llevar tal cual a
+// otro toque
+const plainPhoto = photo => (typeof photo?.toObject === 'function' ? photo.toObject() : { ...photo });
 
 
 // stampServerChange = «una rotación ABIERTA cambió en el servidor y no en Mesas»: una corrección, un toque añadido o

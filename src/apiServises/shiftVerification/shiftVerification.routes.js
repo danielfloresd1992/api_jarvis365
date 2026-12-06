@@ -3,6 +3,7 @@ import controller from './shiftVerification.controller.js';
 import { asyncHandler } from '../../middleware/asyncHandler.js';
 import { extendSession, validateSession } from '../../middleware/validateSessionAndUser.js';
 import nameApi from '../../libs/name_api.js';
+import { uploadVerificationPhoto, VERIFICATION_PHOTO_MAX_MB } from '../../util/multer.js';
 const routerShiftVerification = express.Router();
 
 
@@ -45,8 +46,10 @@ const routerShiftVerification = express.Router();
 //                                                       breakUp?, tableCleaning? }
 //        Recupera una rotación del video: se crea guardada (recovered: true) y entra en la verificación.
 //
-//   POST /shift-verification/id=<_id>/rotation=<_id>/touch    body: { pass, ref?, name, hourTouch, hourTouchFinish? }
-//        Recupera un toque del video en esa rotación.
+//   POST /shift-verification/id=<_id>/rotation=<_id>/touch    multipart: { pass, ref?, name, hourTouch, hourTouchFinish?,
+//                                                                          photo }
+//        Recupera un toque del video en esa rotación. `photo` es la foto de la verificación, la captura del video que
+//        lo muestra: obligatoria (400 sin ella), una imagen PNG, JPG o WEBP de hasta 10 MB. Se guarda en el toque.
 //
 //   PUT  /shift-verification/id=<_id>/rotation=<_id>                    body: { pass, tableNumber }
 //   PUT  /shift-verification/id=<_id>/rotation=<_id>/touch=<_id>        body: { pass, ref, name }
@@ -88,7 +91,18 @@ routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/check`, extend
 
 routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation`, extendSession, validateSession, asyncHandler(controller.recoverRotation));
 
-routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch`, extendSession, validateSession, asyncHandler(controller.recoverTouch));
+// photoUpload = «la foto de la verificación, que llega en multipart (campo `photo`)». Lo que multer rechace —no es una
+// imagen, pesa demasiado, viene más de una— sale 400 con su motivo, como cualquier error de entrada, y no como un error
+// del servidor. Que falte lo responde el controlador (recoverTouch).
+const photoUpload = (req, res, next) => uploadVerificationPhoto.single('photo')(req, res, (error) => {
+    if (!error) return next();
+    const message = error.code === 'LIMIT_FILE_SIZE'
+        ? `La foto de la verificación pesa más de ${VERIFICATION_PHOTO_MAX_MB} MB`
+        : error.name === 'MulterError' ? 'Va una sola foto, en el campo «photo»' : error.message;
+    return res.status(400).json({ status: 400, error: 'Bad request', message });
+});
+
+routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch`, extendSession, validateSession, photoUpload, asyncHandler(controller.recoverTouch));
 
 // Las correcciones del verificador: el número de mesa de una rotación, el gerente de un toque y sus horas (pedido del usuario)
 routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/rotation=:rotationId`, extendSession, validateSession, asyncHandler(controller.correctTable));

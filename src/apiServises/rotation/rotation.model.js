@@ -1,6 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { isTakeOutTable } from './rotation.lib.js';
-import { SHIFTS, ROTATION_STATUSES } from './rotation.schema.js';
+import { SHIFTS, ROTATION_STATUSES, TOUCH_RANKS } from './rotation.schema.js';
 
 
 
@@ -75,6 +75,22 @@ const Process = new Schema({
 // `shift` es su turno, 'day' o 'night', y lo pone SIEMPRE el servidor (pedido del usuario, 2026-12-05: para segmentar
 // los toques entre diurno y nocturno): sale de su propia hora (hourTouch) con el horario del local, como el de la
 // rotación sale de su Ocupa (decideShifts, en rotationShift.service.js). null en los de antes de existir el campo.
+// `photo` es la foto de la verificación (pedido del usuario, 2026-12-06): la captura del video con la que el verificador
+// recuperó el toque, obligatoria al recuperarlo (POST /shift-verification/…/touch). null en los que anotó el operador y
+// en los recuperados de antes. La pone solo el servidor: Mesas no la conoce, y cuando vuelve a subir la lista de toques
+// el servidor se la devuelve a su toque (keepIds, en rotation.lib.js).
+// `rank` es si es el PRIMER TOQUE de la rotación ('first') o uno de los otros ('other'), y null si la verificación dice
+// que no está en el video (pedido del usuario, 2026-12-06: «un primer toque por cada rotación»). Lo pone SIEMPRE el
+// servidor, con cada cambio de la rotación y con cada marca de la verificación: la regla está en touchRank.lib.js.
+// null en los de antes de existir el campo hasta que su rotación vuelva a cambiar.
+const TouchPhoto = new Schema({
+    url:        { type: String, required: true },    // dónde se ve: GET /novelty/img=<filename>
+    filename:   { type: String, required: true },    // el archivo en el disco del servidor (carpeta imageNovelty)
+    pass:       { type: Number, enum: [1, 2], required: true },   // la verificación que la subió
+    uploadedBy: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+    uploadedAt: { type: Date, default: null },
+}, { _id: false });
+
 const Touch = new Schema({
     ref:             { type: Schema.Types.ObjectId, ref: 'Manager', default: null },
     name:            { type: String, default: '' },
@@ -84,6 +100,8 @@ const Touch = new Schema({
     recovered:       { type: Boolean, default: false },
     clientId:        { type: String, default: '' },   // su id en Jarvis-express365 (UUIDv4), para rehacerlo en Mesas
     shift:           { type: String, enum: [...SHIFTS, null], default: null },   // su turno: lo decide el servidor
+    photo:           { type: TouchPhoto, default: null },   // la foto de la verificación: solo en los recuperados
+    rank:            { type: String, enum: [...TOUCH_RANKS, null], default: null },   // primer toque u otro: lo decide el servidor
 });
 
 

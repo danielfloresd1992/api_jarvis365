@@ -1254,3 +1254,146 @@ test('turno: a qué hora del LOCAL empieza la noche, para enseñársela a quien 
     assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: null }), null);
     assert.equal(localShiftChangeOf({ operationalDate: viernes, schedule: { shiftChange: [] } }), null);
 });
+
+// ── LA FOTO DE LA VERIFICACIÓN (pedido del usuario, 2026-12-06): la pone solo el servidor y Mesas no la sube ──
+
+test('applySync conserva la foto de la verificación de un toque recuperado cuando Mesas vuelve a subir sus toques', async () => {
+    const { keepIds } = await import('../src/apiServises/rotation/rotation.lib.js');
+    const dia = operationalDateOf(new Date(ROTACION.date));
+    const rotacion = new RotationModel({ establishment: ID, clientId: ABIERTA.clientId, createdBy: ID });
+    applySync(rotacion, await syncValidate.validate(ABIERTA, OPC), { userId: OTRO, operationalDate: dia });
+
+    //  La verificación lo recupera con su foto (como recoverTouch)
+    const foto = { url: 'https://api.ejemplo/novelty/img=verification_1.png', filename: 'verification_1.png', pass: 1, uploadedBy: ID, uploadedAt: new Date('2026-12-06T19:05:00.000Z') };
+    rotacion.touch[0].photo = foto;
+    await rotacion.validate();
+    const toque = String(rotacion.touch[0]._id);
+
+    //  Mesas lo vuelve a subir sin la foto (no la conoce; si la mandara, syncValidate la quita) y con otra hora
+    const subida = await syncValidate.validate({ ...ABIERTA, touch: [{ ...ABIERTA.touch[0], hourTouch: '10:04:00', photo: { url: 'x' } }] }, OPC);
+    assert.equal(subida.touch[0].photo, undefined, 'syncValidate no deja pasar una foto que venga de Mesas');
+    applySync(rotacion, subida, { userId: OTRO, operationalDate: dia });
+    await rotacion.validate();
+    assert.equal(String(rotacion.touch[0]._id), toque);
+    assert.equal(rotacion.touch[0].hourTouch, '10:04:00');
+    assert.equal(rotacion.touch[0].photo?.filename, 'verification_1.png', 'la foto sigue en su toque');
+    assert.equal(rotacion.touch[0].photo?.pass, 1);
+
+    //  keepIds, suelta: la foto va con el toque de su clientId, y un toque sin foto sigue sin ella
+    const actuales = [{ _id: 'a', clientId: 'x', photo: { url: 'u', filename: 'f', pass: 2 } }, { _id: 'b', clientId: 'y', photo: null }];
+    assert.deepEqual(keepIds(actuales, [{ clientId: 'x' }, { clientId: 'y' }]), [
+        { clientId: 'x', _id: 'a', photo: { url: 'u', filename: 'f', pass: 2 } }, { clientId: 'y', _id: 'b' },
+    ]);
+});
+
+test('un toque sin foto la guarda como null, y la foto pide su dirección, su archivo y su verificación', () => {
+    const rotacion = new RotationModel({ ...ROTACION, operationalDate: operationalDateOf(ROTACION.date), createdBy: ID });
+    assert.equal(rotacion.touch[0]?.photo ?? null, null);
+    rotacion.touch[0].photo = { url: 'u' };
+    const error = rotacion.validateSync();
+    assert.ok(error?.errors?.['touch.0.photo.filename'], 'sin archivo no vale');
+    assert.ok(error?.errors?.['touch.0.photo.pass'], 'sin verificación no vale');
+});
+
+
+// ══════════════════════════════════════════════════════════════════════
+// EL PRIMER TOQUE DE CADA ROTACIÓN (pedido del usuario, 2026-12-06)
+// ══════════════════════════════════════════════════════════════════════
+// Uno solo por rotación: el más temprano de los que están, en el orden del día operativo. En una diurna con toques
+// nocturnos, el diurno; lo que la verificación dice que no está, no cuenta y el siguiente pasa a ser el primero.
+// (Las importaciones de un módulo se elevan: estas valen aunque estén aquí abajo.)
+
+import { ranksOf, stampRanks, goneTouchesOf, TOUCH_RANKS } from '../src/apiServises/rotation/touchRank.lib.js';
+import { mergedEntryOf } from '../src/apiServises/rotation/rotation.lib.js';
+import { decideTouchRanks } from '../src/apiServises/rotation/touchRank.service.js';
+const touch = (id: string, hourTouch: string, extra: Record<string, unknown> = {}) => ({ _id: id, hourTouch, ...extra });
+const ranks = (touches: any[], gone = new Set<string>()) => Object.fromEntries(ranksOf(touches, gone));
+const confirmed = { status: 'confirmed' };
+const notFound = { status: 'notFound' };
+
+test('los valores: primero u otro', () => {
+    assert.deepEqual(TOUCH_RANKS, ['first', 'other']);
+});
+
+test('el primero es el más temprano, aunque no sea el primero de la lista; los demás son otros', () => {
+    assert.deepEqual(ranks([touch('b', '13:20:00'), touch('a', '13:05:00'), touch('c', '13:40:00')]), { b: 'other', a: 'first', c: 'other' });
+    assert.deepEqual(ranks([touch('a', '13:05:00')]), { a: 'first' });
+    assert.deepEqual(ranks([]), {});
+});
+
+test('una rotación diurna con toques nocturnos: el primero es el diurno, y los nocturnos —también los recuperados— son otros', () => {
+    const touches = [touch('dia', '16:50:00'), touch('noche', '17:05:00'), touch('madrugada', '00:30:00'), touch('recuperado', '17:01:00', { recovered: true })];
+    assert.deepEqual(ranks(touches), { dia: 'first', noche: 'other', madrugada: 'other', recuperado: 'other' });
+});
+
+test('la madrugada va después de la noche: la jornada abre a las 08:00', () => {
+    assert.deepEqual(ranks([touch('madrugada', '00:30:00'), touch('noche', '23:10:00')]), { madrugada: 'other', noche: 'first' });
+    assert.deepEqual(ranks([touch('apertura', '08:00:00'), touch('antes', '07:59:59')]), { apertura: 'first', antes: 'other' });
+});
+
+test('uno recuperado que se dio antes que el primero pasa a ser el primero: es el que se dio primero', () => {
+    assert.deepEqual(ranks([touch('operador', '13:20:00'), touch('recuperado', '13:08:00', { recovered: true })]), { operador: 'other', recuperado: 'first' });
+});
+
+test('lo que la verificación dice que no está no cuenta, y el siguiente pasa a ser el primero', () => {
+    const touches = [touch('a', '13:05:00'), touch('b', '13:20:00'), touch('c', '13:40:00')];
+    assert.deepEqual(ranks(touches, new Set(['a'])), { a: null, b: 'first', c: 'other' });
+    assert.deepEqual(ranks(touches, new Set(['a', 'b', 'c'])), { a: null, b: null, c: null });
+});
+
+test('sin hora van detrás (por su clic y su sitio): si hay toques, siempre hay un primero', () => {
+    assert.deepEqual(ranks([touch('sin', ''), touch('con', '13:05:00')]), { sin: 'other', con: 'first' });
+    const noHours = [touch('tarde', '', { createdAt: '2026-12-06T18:00:00.000Z' }), touch('pronto', '', { createdAt: '2026-12-06T17:00:00.000Z' })];
+    assert.deepEqual(ranks(noHours), { tarde: 'other', pronto: 'first' });
+    assert.deepEqual(ranks([touch('uno', ''), touch('dos', '')]), { uno: 'first', dos: 'other' });
+    //  Dos a la misma hora: el de antes en la lista
+    assert.deepEqual(ranks([touch('uno', '13:05:00'), touch('dos', '13:05:00')]), { uno: 'first', dos: 'other' });
+});
+
+test('lo que no está, según la verificación: cuenta lo último que se dijo, y la rotación que no está se lleva sus toques', () => {
+    const touches = [touch('a', '13:05:00'), touch('b', '13:20:00')];
+    const entry = { first: confirmed, second: null, touches: [{ touch: 'a', first: notFound, second: null }, { touch: 'b', first: confirmed, second: null }] };
+    assert.deepEqual([...goneTouchesOf(entry, touches)], ['a']);
+    //  La 2 lo devuelve
+    const returned = { ...entry, touches: [{ touch: 'a', first: notFound, second: confirmed }, entry.touches[1]] };
+    assert.deepEqual([...goneTouchesOf(returned, touches)], []);
+    //  La mesa entera no está
+    assert.deepEqual([...goneTouchesOf({ first: notFound, second: null, touches: [] }, touches)].sort(), ['a', 'b']);
+    assert.deepEqual([...goneTouchesOf(null, touches)], []);
+});
+
+test('una rotación que está en la diurna y, heredada, en la nocturna: los toques de las dos cuentan', () => {
+    const touches = [touch('dia', '16:50:00'), touch('noche', '17:05:00'), touch('noche2', '18:00:00')];
+    const day = { rotations: [{ rotation: 'r1', first: confirmed, second: null, touches: [{ touch: 'dia', first: notFound, second: null }] }] };
+    const night = { rotations: [{ rotation: 'r1', carried: true, first: null, second: null, touches: [{ touch: 'noche', first: confirmed, second: null }, { touch: 'noche2', first: confirmed, second: null }] }] };
+    const gone = goneTouchesOf(mergedEntryOf([day, night], 'r1'), touches);
+    assert.deepEqual(ranks(touches, gone), { dia: null, noche: 'first', noche2: 'other' }, 'sin el diurno, el primero es el nocturno más temprano');
+    const kept = goneTouchesOf(mergedEntryOf([night, { rotations: [{ ...day.rotations[0], touches: [{ touch: 'dia', first: confirmed, second: null }] }] }], 'r1'), touches);
+    assert.deepEqual(ranks(touches, kept), { dia: 'first', noche: 'other', noche2: 'other' });
+});
+
+test('stampRanks lo pone en cada toque y devuelve solo lo que cambió; la segunda vez, nada', () => {
+    const rotation = { touch: [touch('a', '13:20:00', { rank: 'first' }), touch('b', '13:05:00')] };
+    assert.deepEqual(stampRanks(rotation), [{ _id: 'a', rank: 'other' }, { _id: 'b', rank: 'first' }]);
+    assert.deepEqual(rotation.touch.map(item => item.rank), ['other', 'first']);
+    assert.deepEqual(stampRanks(rotation), []);
+    assert.deepEqual(stampRanks({ touch: [] }), []);
+    assert.deepEqual(stampRanks({}), []);
+});
+
+test('en una rotación de verdad: se decide al guardarla, Mesas no lo puede mandar y el modelo solo acepta primero, otro o null', async () => {
+    const incoming = await syncValidate.validate({
+        establishment: ID, clientId: 'c-1', status: 'open', date: '2026-12-06T17:00:00.000Z', tableNumber: '12', hourOccupies: '12:50:00',
+        touch: [{ ref: null, name: 'G2', hourTouch: '13:20:00', clientId: 't-2', rank: 'first' }, { ref: null, name: 'G1', hourTouch: '13:05:00', clientId: 't-1' }],
+    }, OPC);
+    assert.equal(incoming.touch[0].rank, undefined, 'syncValidate quita el rank que mande Mesas');
+
+    const rotation = new RotationModel({ ...incoming, createdBy: ID, operationalDate: new Date('2026-12-06T00:00:00.000Z') });
+    const changed = await decideTouchRanks(rotation, []);
+    assert.equal(changed.length, 2);
+    assert.deepEqual(rotation.touch.map((item: any) => [item.name, item.rank]), [['G2', 'other'], ['G1', 'first']]);
+    assert.equal(rotation.validateSync(), undefined);
+
+    rotation.touch[0].rank = 'segundo';
+    assert.ok(rotation.validateSync()?.errors?.['touch.0.rank'], 'otro valor no vale');
+});

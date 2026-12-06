@@ -14,6 +14,7 @@ import {
     commentProblem, commentOf, commentOwnerProblem,
     effectivenessOf, firstPassEffectivenessOf, originalTimes, correctionGap, MOMENT_TOLERANCE, TOUCH_TOLERANCE,
     touchShiftOf, touchesOfShift, crossesInto, scopeOf, momentShiftOf, carriedProblem, mergeCarriedMarks,
+    PHOTO_REQUIRED_MESSAGE, touchPhotoOf,
 } from '../src/apiServises/shiftVerification/shiftVerification.lib.js';
 import ShiftVerificationModel from '../src/apiServises/shiftVerification/shiftVerification.model.js';
 
@@ -1132,4 +1133,21 @@ test('el modelo guarda si una entrada es heredada; por defecto, no', () => {
     assert.equal(verification.validateSync(), undefined);
     assert.equal(verification.rotations[0].carried, true);
     assert.equal(verification.rotations[1].carried, false);
+});
+
+// ── LA FOTO DE LA VERIFICACIÓN (pedido del usuario, 2026-12-06): recuperar un toque pide la captura del video ──
+
+test('la foto de la verificación: cómo se guarda en el toque, y sin archivo no hay foto', () => {
+    const now = new Date('2026-12-06T19:05:00.000Z');
+    const photo = touchPhotoOf({ filename: 'verification_1765047900000_42.png' }, { pass: 1, userId: 'u1', now, baseUrl: 'https://api.ejemplo/api_jarvis/v1' });
+    assert.deepEqual(photo, {
+        url: 'https://api.ejemplo/api_jarvis/v1/novelty/img=verification_1765047900000_42.png',
+        filename: 'verification_1765047900000_42.png',
+        pass: 1,
+        uploadedBy: 'u1',
+        uploadedAt: now,
+    });
+    assert.equal(touchPhotoOf(null, { pass: 1 }), null);
+    assert.equal(touchPhotoOf({}, { pass: 2 }), null);
+    assert.match(PHOTO_REQUIRED_MESSAGE, /foto/);
 });
