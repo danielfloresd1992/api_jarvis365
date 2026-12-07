@@ -43,7 +43,17 @@ Dos archivos instalan un hook de resolución que reescribe `./x.js` a `./x.ts` c
 
 ### Arranque
 
-`src/server.ts` lee los certificados de `cert/` de forma síncrona y crea **siempre** un servidor HTTPS. No hay elección entre HTTP y HTTPS: si faltan los certificados el proceso muere al importar. Como `cert/` está en `.gitignore`, **un clon limpio no arranca** sin provisionar los certificados aparte.
+`src/server.ts` lee los certificados de `cert/`, en la raíz del proyecto y sin subcarpetas, de forma síncrona y crea **siempre** un servidor HTTPS. No hay elección entre HTTP y HTTPS: si faltan los certificados el proceso no arranca, y el error dice qué archivo falta. Como `cert/` está en `.gitignore`, **un clon limpio no arranca** sin provisionar los certificados aparte.
+
+**Qué archivos de certificado lee.** Los lee `src/util/tlsFiles.js`, y en `cert/` van los cuatro del zip de certbot tal cual:
+- `fullchain.pem` y `privkey.pem`: estos son los que usa.
+- `cert.pem` **no sirve**, porque no trae la cadena. Los navegadores la completan solos, pero Node y Netlify rechazan la conexión. El proxy de insights365 en Netlify daba 502 por eso hasta el 2026-12-07.
+- Al arrancar avisa si al certificado le falta la cadena o si quedan 21 días o menos para el vencimiento.
+- Si la clave no es la del certificado, para el arranque con un mensaje que dice qué archivo sobra.
+
+Al renovar, descomprime el zip nuevo en `cert/` y reinicia.
+
+**Ojo con `cert/`.** Las rutas de validación (`/.well-known/...` en `server.ts` y una fija en `app.ts`) leen de otra carpeta, `cert/` junto al código (`dist/cert` o `src/cert`). **Nunca deben apuntar al `cert/` de la raíz**, porque ahí está la clave privada.
 
 Hay además una segunda aplicación HTTP en el puerto 8080 que solo sirve los archivos de validación de certificados. No comparte middleware con la principal.
 

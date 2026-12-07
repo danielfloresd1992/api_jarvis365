@@ -1,6 +1,5 @@
 import express, { Request, Response, NextFunction, Express } from 'express';
 import { createServer, Server } from 'https';
-import { readFileSync } from 'fs';
 import { app } from './app';
 
 import { io } from './services/socket/io.ts'
@@ -8,6 +7,7 @@ import { io } from './services/socket/io.ts'
 import { config as dotenvConfig } from 'dotenv';
 import { logBanner, logServerStart, logHttpStart, logSocketStart } from './util/logger.js';
 import { fileInside } from './util/safeFile.js';
+import { loadTlsFiles } from './util/tlsFiles.js';
 import { startAttendanceReportScheduler } from './apiServises/attendanceUser/report/attendanceReport.job.js';
 import { startMonitoringWatcher } from './services/monitoring/monitoringWatcher.js';
 import { startDvrAlertScheduler } from './apiServises/dvrFailure/dvrAlert.job.js';
@@ -57,10 +57,10 @@ const httpPort: number = appConfig.PORT;
 
 
 
-const sslOptions = {
-    cert: readFileSync(join(__dirname, '../cert/server/amazona365_ddns_net.crt')),
-    key: readFileSync(join(__dirname, '../cert/server/privatejarvis.key'))
-};
+// El certificado TLS: los archivos de certbot en cert/ de la raíz del proyecto, fullchain.pem (con su cadena) y
+// privkey.pem. Sin la cadena, Node y Netlify rechazan la conexión aunque los navegadores no (util/tlsFiles.js)
+const tls = loadTlsFiles(join(__dirname, '../cert'));
+const sslOptions = { cert: tls.cert, key: tls.key };
 
 const server: Server = createServer(sslOptions, app);
 
@@ -86,7 +86,8 @@ app_dev.get('/.well-known/pki-validation/:file_name',
     async (req: Request, res: Response, next: NextFunction) => {
         try {
             const { file_name } = req.params;
-            // El nombre llega de la URL: fileInside no deja salir de cert/ (cert/server, con la clave TLS, está a dos carpetas)
+            // El nombre llega de la URL: fileInside no deja salir de esta carpeta (dist/cert o src/cert). La clave TLS está
+            // en cert/ de la raíz, una carpeta más arriba: esta ruta nunca debe apuntar ahí
             const filePath = fileInside(join(__dirname, 'cert'), file_name);
             if (!filePath) return res.status(404).json({ error: 'File not found', status: 404 });
 
@@ -111,7 +112,8 @@ app_dev.get('/.well-known/acme-challenge/:file_name',
     async (req: Request, res: Response, next: NextFunction) => {
         try {
             const { file_name } = req.params;
-            // El nombre llega de la URL: fileInside no deja salir de cert/ (cert/server, con la clave TLS, está a dos carpetas)
+            // El nombre llega de la URL: fileInside no deja salir de esta carpeta (dist/cert o src/cert). La clave TLS está
+            // en cert/ de la raíz, una carpeta más arriba: esta ruta nunca debe apuntar ahí
             const filePath = fileInside(join(__dirname, 'cert'), file_name);
             if (!filePath) return res.status(404).json({ error: 'File not found', status: 404 });
 
