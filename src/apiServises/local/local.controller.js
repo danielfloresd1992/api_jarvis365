@@ -11,6 +11,7 @@ import Franchise from '../franchise/franchiseImg.model.js';
 import colors from 'colors';
 import mongoose from 'mongoose';
 import convertBoolean from '../../script/convertBoolean.js';
+import { fileInside } from '../../util/safeFile.js';
 import { localFilterOf } from '../access/access.lib.js';
 import { notify, diffChanges, actorFromSession } from '../notification/notification.service.js';
 
@@ -125,8 +126,9 @@ controller.local_cache = (req, res) => {
 
 
 controller.getImage = async (req, res) => {
-    const img = req.params.image;
-    const pathImg = path.join(dirPath, img);
+    // El nombre llega de la URL: fileInside no deja salir de la carpeta (util/safeFile.js)
+    const pathImg = fileInside(dirPath, req.params.image);
+    if (!pathImg) return res.status(404).json({ error: 'File not found' });
 
     res.sendFile(pathImg, err => {
         if (err) {

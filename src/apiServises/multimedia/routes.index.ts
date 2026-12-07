@@ -1,6 +1,7 @@
 import os from 'os';
 import { Router, Request, Response } from 'express';
 import { uploadNoveltie, uploadChatFile, dirPathChat } from '../../util/multer';
+import { fileInside } from '../../util/safeFile.js';
 import nameApi from '../../libs/name_api';
 import { validateSession } from '../../middleware/validateSessionAndUser';
 import { join } from 'path';
@@ -25,9 +26,10 @@ routerMultimedia.get(`${nameApi}/multimedia`, async (req: Request, res: Response
 
         if (!nameFile) return res.status(400).json({ error: 'filename is undefined', status: 400 });
 
-        if (resource && resource === 'manager') pathFile = join(documentsPath, `/imagen_clientApp/manager/${nameFile}`);
-
-        else pathFile = join(documentsPath, `/imagen_clientApp/imageNovelty/${nameFile}`);
+        // El nombre llega de la URL: fileInside no deja salir de la carpeta (util/safeFile.js)
+        const folder = resource === 'manager' ? 'manager' : 'imageNovelty';
+        pathFile = fileInside(join(documentsPath, 'imagen_clientApp', folder), nameFile) ?? undefined;
+        if (!pathFile) return res.status(404).json({ error: 'File not found', status: 404 });
 
         const result = await fs.promises.access(pathFile, fs.constants.F_OK);
 
@@ -87,7 +89,12 @@ routerMultimedia.post(`${nameApi}/multimedia/chat`, validateSession, uploadChatF
 // ── Servir un archivo del chat ──
 routerMultimedia.get(`${nameApi}/multimedia/chat/file=:filename`, async (req: Request, res: Response): Promise<void> => {
     try {
-        const pathFile = join(dirPathChat, req.params.filename);
+        // El nombre llega de la URL: fileInside no deja salir de la carpeta (util/safeFile.js)
+        const pathFile = fileInside(dirPathChat, req.params.filename);
+        if (!pathFile) {
+            res.status(404).json({ error: 'File not found', status: 404 });
+            return;
+        }
         await fs.promises.access(pathFile, fs.constants.F_OK);
         res.status(200).sendFile(pathFile);
     }

@@ -13,6 +13,7 @@ import { io } from '../../services/socket/io.js';
 import { validateSession, validateSessionAndUserSuper, validateDayRoleUser } from '../../middleware/validateSessionAndUser.js';
 import { completeDocument } from './reportCompleted.lib.js';
 import { uploadConfigReport, dirConfigImgReport, uploadReportDocument, dirPageImgReport } from '../../util/multer.js';
+import { fileInside } from '../../util/safeFile.js';
 import SMU_MODEL from '../auth/auth.model.js';
 import UserModel from '../user/user.model.js';
 import PageDocument from './page.model.js';
@@ -644,9 +645,9 @@ routerDocument.delete(`${nameApi}/document`, validateSession, validateSessionAnd
 
 routerDocument.get(`${nameApi}/document/page/img/file=:filename`, async (req, res) => {
     try {
-        const { filename } = req.params;
-        console.log(dirPageImgReport)
-        const pathFile = join(dirPageImgReport, `/${filename}`);
+        // El nombre llega de la URL: fileInside no deja salir de la carpeta (util/safeFile.js)
+        const pathFile = fileInside(dirPageImgReport, req.params.filename);
+        if (!pathFile) return res.status(404).json({ status: 404, error: 'Not found', message: 'File not found' });
         return res.sendFile(pathFile);
     }
     catch (error) {
@@ -811,8 +812,10 @@ routerDocument.put(`${nameApi}/document/config/img/:id`, validateSession, upload
 
 routerDocument.get(`${nameApi}/document/config/file/:nameFile`, async (req, res) => {
     try {
-        const nameFile = req.params.nameFile;
-        return res.sendFile(join(dirConfigImgReport, nameFile));
+        // El nombre llega de la URL: fileInside no deja salir de la carpeta (util/safeFile.js)
+        const pathFile = fileInside(dirConfigImgReport, req.params.nameFile);
+        if (!pathFile) return res.status(404).json({ status: 404, error: 'Not found', message: 'File not found' });
+        return res.sendFile(pathFile);
     }
     catch (error) {
         console.log(error);

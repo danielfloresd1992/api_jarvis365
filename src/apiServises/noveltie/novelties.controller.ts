@@ -19,6 +19,7 @@ import { Types } from 'mongoose';
 import { config } from 'dotenv';
 import * as url from 'url';
 import nameApi from '../../libs/name_api.js';
+import { fileInside } from '../../util/safeFile.js';
 
 import { Request, Response } from 'express';
 
@@ -605,14 +606,17 @@ export default class ControllerNovelty {
 
 
             if (paramsImg) {
-                const pathFile = join(documentsPath, `/imagen_clientApp/imageNovelty/${paramsImg}`);
+                // El nombre llega de la URL: fileInside no deja salir de la carpeta (util/safeFile.js)
+                const pathFile = fileInside(join(documentsPath, 'imagen_clientApp', 'imageNovelty'), paramsImg);
+                if (!pathFile) return res.status(404).json({ error: 'File not found', status: 404 });
 
                 await fs.promises.access(pathFile, fs.constants.F_OK);
 
                 res.sendFile(pathFile);
             }
             else if (paramsVideo) {
-                const pathFile = join(documentsPath, `/imagen_clientApp/video/${paramsVideo}`);
+                const pathFile = fileInside(join(documentsPath, 'imagen_clientApp', 'video'), paramsVideo);
+                if (!pathFile) return res.status(404).json({ error: 'File not found', status: 404 });
                 await fs.promises.access(pathFile, fs.constants.F_OK);
                 res.sendFile(pathFile);
             }

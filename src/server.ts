@@ -7,6 +7,7 @@ import { io } from './services/socket/io.ts'
 
 import { config as dotenvConfig } from 'dotenv';
 import { logBanner, logServerStart, logHttpStart, logSocketStart } from './util/logger.js';
+import { fileInside } from './util/safeFile.js';
 import { startAttendanceReportScheduler } from './apiServises/attendanceUser/report/attendanceReport.job.js';
 import { startMonitoringWatcher } from './services/monitoring/monitoringWatcher.js';
 import { startDvrAlertScheduler } from './apiServises/dvrFailure/dvrAlert.job.js';
@@ -85,8 +86,10 @@ app_dev.get('/.well-known/pki-validation/:file_name',
     async (req: Request, res: Response, next: NextFunction) => {
         try {
             const { file_name } = req.params;
-            const filePath = join(__dirname, `./cert/${file_name}`);
- 
+            // El nombre llega de la URL: fileInside no deja salir de cert/ (cert/server, con la clave TLS, está a dos carpetas)
+            const filePath = fileInside(join(__dirname, 'cert'), file_name);
+            if (!filePath) return res.status(404).json({ error: 'File not found', status: 404 });
+
 
             res.sendFile(filePath, (err: Error) => {
                 if (err) {
@@ -108,8 +111,9 @@ app_dev.get('/.well-known/acme-challenge/:file_name',
     async (req: Request, res: Response, next: NextFunction) => {
         try {
             const { file_name } = req.params;
-            const filePath = join(__dirname, `./cert/${file_name}`);
-            console.log(filePath);
+            // El nombre llega de la URL: fileInside no deja salir de cert/ (cert/server, con la clave TLS, está a dos carpetas)
+            const filePath = fileInside(join(__dirname, 'cert'), file_name);
+            if (!filePath) return res.status(404).json({ error: 'File not found', status: 404 });
 
             res.sendFile(filePath, (err: Error) => {
                 if (err) {
