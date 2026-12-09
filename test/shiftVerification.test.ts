@@ -14,7 +14,7 @@ import {
     commentProblem, commentOf, commentOwnerProblem,
     effectivenessOf, firstPassEffectivenessOf, originalTimes, correctionGap, MOMENT_TOLERANCE, TOUCH_TOLERANCE,
     touchShiftOf, touchesOfShift, crossesInto, scopeOf, momentShiftOf, carriedProblem, mergeCarriedMarks,
-    PHOTO_REQUIRED_MESSAGE, touchPhotoOf,
+    PHOTO_REQUIRED_MESSAGE, touchPhotoOf, RESTORE_PHOTO_MESSAGE, restorePhotoNeeded, restorePhotoOf,
 } from '../src/apiServises/shiftVerification/shiftVerification.lib.js';
 import ShiftVerificationModel from '../src/apiServises/shiftVerification/shiftVerification.model.js';
 
@@ -1150,4 +1150,49 @@ test('la foto de la verificación: cómo se guarda en el toque, y sin archivo no
     assert.equal(touchPhotoOf(null, { pass: 1 }), null);
     assert.equal(touchPhotoOf({}, { pass: 2 }), null);
     assert.match(PHOTO_REQUIRED_MESSAGE, /foto/);
+});
+
+// ── DEVOLVER UN TOQUE EN LA 2 (pedido del usuario, 2026-12-06): la 1 dijo que no está y la 2 que sí, el mismo toque ──
+
+test('devolver en la 2 un toque que la 1 dio por «no está» pide la foto; lo demás no', () => {
+    const quitado = { touch: TOQUE, first: notFound, second: null };
+    assert.equal(restorePhotoNeeded({ pass: 2, touch: TOQUE, status: 'confirmed', touchEntry: quitado }), true);
+    assert.equal(restorePhotoNeeded({ pass: '2', touch: TOQUE, status: 'confirmed', touchEntry: quitado }), true, 'en multipart el pase llega como texto');
+    assert.equal(restorePhotoNeeded({ pass: 2, touch: TOQUE, status: 'notFound', touchEntry: quitado }), false, 'decir otra vez que no está');
+    assert.equal(restorePhotoNeeded({ pass: 2, touch: TOQUE, status: null, touchEntry: quitado }), false, 'quitar la marca');
+    assert.equal(restorePhotoNeeded({ pass: 2, touch: TOQUE, status: 'confirmed', touchEntry: { touch: TOQUE, first: confirmed } }), false, 'la 1 dijo que está');
+    assert.equal(restorePhotoNeeded({ pass: 2, touch: TOQUE, status: 'confirmed', touchEntry: { touch: TOQUE, first: null } }), false, 'la 1 no lo marcó');
+    assert.equal(restorePhotoNeeded({ pass: 1, touch: TOQUE, status: 'confirmed', touchEntry: quitado }), false, 'la 1 cambiando de idea');
+    assert.equal(restorePhotoNeeded({ pass: 2, touch: null, status: 'confirmed', touchEntry: undefined }), false, 'una rotación no la pide');
+    assert.match(RESTORE_PHOTO_MESSAGE, /verificación 1/);
+});
+
+test('la foto de la marca: la recién subida, o la que ya tenía la marca de la 2 si decía que está', () => {
+    const subida = { url: 'u/nueva.png', filename: 'nueva.png', pass: 2 };
+    const vieja = { url: 'u/vieja.png', filename: 'vieja.png', pass: 2 };
+    assert.equal(restorePhotoOf(subida, { status: 'confirmed', photo: vieja }), subida);
+    assert.equal(restorePhotoOf(null, { status: 'confirmed', photo: vieja }), vieja, 'volver a marcarlo no pide subirla otra vez');
+    assert.equal(restorePhotoOf(null, { status: 'notFound', photo: vieja }), null);
+    assert.equal(restorePhotoOf(null, null), null);
+
+    const now = new Date('2026-12-06T21:00:00.000Z');
+    assert.deepEqual(checkOf({ status: 'confirmed', photo: subida }, VERIFICADORA, now), { status: 'confirmed', note: '', checkedBy: VERIFICADORA, checkedAt: now, photo: subida });
+    assert.equal('photo' in checkOf({ status: 'confirmed' }, VERIFICADORA, now), false, 'sin foto, la marca de siempre');
+    assert.equal(checkOf({ status: null, photo: subida }, VERIFICADORA, now), null);
+});
+
+test('el modelo guarda la foto en la marca de un toque', () => {
+    const verification = new ShiftVerificationModel({
+        establishment: LOCAL, operationalDate: new Date(), shift: 'day',
+        rotations: [{ rotation: ROTACION, first: confirmed, touches: [{ touch: TOQUE, first: notFound, second: { ...confirmed, photo: { url: 'u/f.png', filename: 'f.png', pass: 2, uploadedBy: VERIFICADORA } } }] }],
+    });
+    assert.equal(verification.validateSync(), undefined);
+    assert.equal(verification.rotations[0].touches[0].second.photo.filename, 'f.png');
+    assert.equal(verification.rotations[0].touches[0].first.photo, null, 'una marca sin foto la lleva en null');
+
+    const sinArchivo = new ShiftVerificationModel({
+        establishment: LOCAL, operationalDate: new Date(), shift: 'day',
+        rotations: [{ rotation: ROTACION, touches: [{ touch: TOQUE, second: { ...confirmed, photo: { url: 'u/f.png', pass: 2 } } }] }],
+    });
+    assert.ok(sinArchivo.validateSync()?.errors?.['rotations.0.touches.0.second.photo.filename']);
 });

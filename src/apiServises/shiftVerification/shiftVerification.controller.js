@@ -26,7 +26,7 @@ import {
     passProblem, closeProblem, totalsOf, withSummary, summarizeDay, operationalInstant, dayKeyOf, PEOPLE,
     historyEntry, limitsOf, delaysOf, commentProblem, commentOf, commentOwnerProblem, checkersOf, marksOf,
     effectivenessOf, firstPassEffectivenessOf, scopeOf, carriedProblem, mergeCarriedMarks,
-    PHOTO_REQUIRED_MESSAGE, touchPhotoOf,
+    PHOTO_REQUIRED_MESSAGE, touchPhotoOf, RESTORE_PHOTO_MESSAGE, restorePhotoNeeded, restorePhotoOf,
 } from './shiftVerification.lib.js';
 
 
@@ -258,8 +258,12 @@ controller.openVerification = async (req, res) => {
 // PUT /shift-verification/id=:id/check — marca una rotación, o uno de sus toques, en una de las dos verificaciones
 // Body: { pass, rotation, touch?, status: 'confirmed' | 'notFound' | null, note? }. null quita la marca. 409 si esa
 // verificación está cerrada, o si es la 2 y la 1 sigue abierta; 423 si la tiene otra persona. Queda en el historial.
+// Devolver en la 2 un toque que la 1 dio por «no está» pide la captura del video (pedido del usuario, 2026-12-06): va
+// en multipart con `photo`, y sin ella es 400 (restorePhotoNeeded). Se guarda en la marca. Lo demás va en JSON, como
+// siempre; una foto que llegue sin hacer falta se borra.
 controller.check = async (req, res) => {
 
+    dropPhotoIfRefused(req, res);
     if (!req.session?.userId) return unauthorized(res, 'verificar');
 
     const body = await checkValidate.validate(req.body, OPTIONS);
@@ -279,10 +283,21 @@ controller.check = async (req, res) => {
     const target = found.touchEntry ?? found.entry;
     const key = passKey(body.pass);
     const before = target[key]?.status ?? null;
-    target[key] = checkOf(body, req.session.userId);
+
+    //  La 1 dijo que ese toque no está y la 2 dice que sí: con la captura del video que lo muestra
+    const needsPhoto = restorePhotoNeeded({ ...body, touchEntry: found.touchEntry });
+    const now = new Date();
+    const uploaded = needsPhoto ? touchPhotoOf(req.file, { pass: body.pass, userId: req.session.userId, now, baseUrl: publicApi() }) : null;
+    const kept = target[key]?.photo;
+    const photo = needsPhoto ? restorePhotoOf(uploaded, target[key] && { status: target[key].status, photo: typeof kept?.toObject === 'function' ? kept.toObject() : kept }) : null;
+    if (needsPhoto && !photo) return res.status(400).json({ status: 400, error: 'Bad request', message: RESTORE_PHOTO_MESSAGE });
+    if (!uploaded && req.file?.path) fs.promises.unlink(req.file.path).catch(() => undefined);
+
+    target[key] = checkOf({ ...body, photo }, req.session.userId, now);
 
     const rotation = await RotationModel.findById(body.rotation).select('tableNumber hourOccupies touch').lean();
     const touch = body.touch ? rotation?.touch?.find(item => String(item._id) === String(body.touch)) : null;
+    const touchNote = touch ? `Toque de ${touch.name || 'gerente'} a las ${touch.hourTouch || 'sin hora'}, ${tableNote(rotation).toLowerCase()}` : '';
     verification.history.push(historyEntry({
         action: 'mark',
         userId: req.session.userId,
@@ -291,7 +306,7 @@ controller.check = async (req, res) => {
         touch: body.touch,
         from: before,
         to: body.status,
-        note: touch ? `Toque de ${touch.name || 'gerente'} a las ${touch.hourTouch || 'sin hora'}, ${tableNote(rotation).toLowerCase()}` : tableNote(rotation),
+        note: touch ? `${touchNote}${uploaded ? ' · con la foto del video' : ''}` : tableNote(rotation),
     }));
 
     await verification.save();

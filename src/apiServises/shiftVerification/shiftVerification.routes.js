@@ -40,7 +40,9 @@ const routerShiftVerification = express.Router();
 //
 //   PUT  /shift-verification/id=<_id>/check     body: { pass: 1|2, rotation, touch?, status, note? }
 //        Marca una rotación —o, con `touch`, uno de sus toques— en esa verificación: 'confirmed', 'notFound',
-//        o null para quitar la marca.
+//        o null para quitar la marca. Devolver en la 2 un toque que la 1 dio por «no está» va en multipart con
+//        `photo`, la captura del video que lo muestra: obligatoria (400 sin ella), como la de un toque recuperado.
+//        Se guarda en la marca (second.photo).
 //
 //   POST /shift-verification/id=<_id>/rotation  body: { pass, tableNumber, hourOccupies, hourFirstAttention?,
 //                                                       breakUp?, tableCleaning? }
@@ -87,13 +89,10 @@ routerShiftVerification.get(`${nameApi}/shift-verification/marks`, extendSession
 
 routerShiftVerification.post(`${nameApi}/shift-verification`, extendSession, validateSession, asyncHandler(controller.openVerification));
 
-routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/check`, extendSession, validateSession, asyncHandler(controller.check));
-
-routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation`, extendSession, validateSession, asyncHandler(controller.recoverRotation));
-
 // photoUpload = «la foto de la verificación, que llega en multipart (campo `photo`)». Lo que multer rechace —no es una
 // imagen, pesa demasiado, viene más de una— sale 400 con su motivo, como cualquier error de entrada, y no como un error
-// del servidor. Que falte lo responde el controlador (recoverTouch).
+// del servidor. Que falte lo responde el controlador (recoverTouch, y check cuando la marca la pide). Una petición en
+// JSON pasa sin tocarla: multer solo lee el multipart.
 const photoUpload = (req, res, next) => uploadVerificationPhoto.single('photo')(req, res, (error) => {
     if (!error) return next();
     const message = error.code === 'LIMIT_FILE_SIZE'
@@ -101,6 +100,10 @@ const photoUpload = (req, res, next) => uploadVerificationPhoto.single('photo')(
         : error.name === 'MulterError' ? 'Va una sola foto, en el campo «photo»' : error.message;
     return res.status(400).json({ status: 400, error: 'Bad request', message });
 });
+
+routerShiftVerification.put(`${nameApi}/shift-verification/id=:id/check`, extendSession, validateSession, photoUpload, asyncHandler(controller.check));
+
+routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation`, extendSession, validateSession, asyncHandler(controller.recoverRotation));
 
 routerShiftVerification.post(`${nameApi}/shift-verification/id=:id/rotation=:rotationId/touch`, extendSession, validateSession, photoUpload, asyncHandler(controller.recoverTouch));
 

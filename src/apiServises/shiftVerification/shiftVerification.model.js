@@ -29,12 +29,26 @@ import { CHECK_STATUSES, ORIGINS, HISTORY_ACTIONS, DELAY_KINDS, PASSES, COMMENT_
 
 
 
+// ── LA FOTO DE UNA MARCA: la captura del video con la que se decidió ──
+// Pedido del usuario (2026-12-06): si la verificación 1 dijo que un toque NO está y la 2 dice que sí está —el mismo
+// toque—, la 2 tiene que adjuntar la captura del video que lo muestra (restorePhotoNeeded, en shiftVerification.lib.js).
+// Va en la marca, no en el toque: es la prueba de esa marca, y si la 2 cambia de idea se va con ella. Se sirve como las
+// imágenes de las novedades, igual que la foto de un toque recuperado (Touch.photo, en rotation.model.js).
+const MarkPhoto = new Schema({
+    url:        { type: String, required: true },                        // de donde se ve (GET /novelty/img=<archivo>)
+    filename:   { type: String, required: true },                        // el archivo en la carpeta de las imágenes
+    pass:       { type: Number, enum: PASSES, required: true },          // la verificación que la subió
+    uploadedBy: { type: Schema.Types.ObjectId, ref: 'user', default: null },
+    uploadedAt: { type: Date, default: Date.now },
+}, { _id: false });
+
 // ── UNA MARCA: lo que dijo una verificación de una rotación o de un toque ──
 const Check = new Schema({
     status:    { type: String, enum: CHECK_STATUSES, required: true },   // 'confirmed': está en el video; 'notFound': no está
     note:      { type: String, default: '' },                            // por qué, si hace falta decirlo
     checkedBy: { type: Schema.Types.ObjectId, ref: 'user', required: true },
     checkedAt: { type: Date, default: Date.now },
+    photo:     { type: MarkPhoto, default: null },                       // la captura del video, si la marca la pide
 }, { _id: false });
 
 

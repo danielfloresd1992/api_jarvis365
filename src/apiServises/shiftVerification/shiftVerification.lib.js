@@ -335,10 +335,10 @@ export const passKey = (pass) => (Number(pass) === 2 ? 'second' : 'first');
 // lo de la primera. null si ninguna lo miró.
 export const finalCheck = (entry) => entry?.second ?? entry?.first ?? null;
 
-// checkOf = «la marca de una verificación»: lo que dijo, la nota, quién y cuándo. null si `status` es null
-// (quitar la marca).
-export const checkOf = ({ status, note = '' }, userId, now = new Date()) => (status
-    ? { status, note: note ?? '', checkedBy: userId, checkedAt: now }
+// checkOf = «la marca de una verificación»: lo que dijo, la nota, quién y cuándo, y la captura del video si la marca
+// la pide (`photo`, de touchPhotoOf; restorePhotoNeeded). null si `status` es null (quitar la marca).
+export const checkOf = ({ status, note = '', photo = null }, userId, now = new Date()) => (status
+    ? { status, note: note ?? '', checkedBy: userId, checkedAt: now, ...(photo ? { photo } : {}) }
     : null);
 
 
@@ -385,6 +385,29 @@ export function touchPhotoOf(file, { pass, userId = null, now = new Date(), base
         uploadedAt: now,
     };
 }
+
+
+// ── DEVOLVER UN TOQUE EN LA VERIFICACIÓN 2 (pedido del usuario, 2026-12-06) ──
+// «Si en la primera verificación quité un toque que no estaba y luego se volvió a poner que sí estaba en la segunda
+// verificación, quiero que pida foto en la segunda verificación», «si es el mismo toque». La foto va en la marca de la 2
+// (Check.photo, en shiftVerification.model.js). Solo los toques: una rotación devuelta no la pide.
+
+export const RESTORE_PHOTO_MESSAGE = 'Falta la foto de la verificación: la verificación 1 dijo que este toque no está, y para decir que sí está hace falta la captura del video que lo muestra';
+
+// restorePhotoNeeded = «esa marca tiene que llevar la captura del video»: es la verificación 2, de un toque, dice que
+// está, y la 1 dijo de ese mismo toque que no está
+// 📥 Recibe:   { pass: 2, touch: '<_id>', status: 'confirmed', touchEntry: { first: { status: 'notFound' } } }
+// 📤 Devuelve: true
+export const restorePhotoNeeded = ({ pass, touch, status, touchEntry }) => Number(pass) === 2
+    && Boolean(touch)
+    && status === 'confirmed'
+    && touchEntry?.first?.status === 'notFound';
+
+// restorePhotoOf = «la foto que lleva la marca nueva»: la que se acaba de subir o, si no vino ninguna, la que ya tenía
+// la marca de la 2 si también decía que está (volver a marcarlo no pide subirla otra vez). null si no hay ninguna.
+// 📥 Recibe:   la foto subida (touchPhotoOf, o null) y la marca de la 2 que había ({ status, photo } o null)
+export const restorePhotoOf = (uploaded, current) => uploaded
+    ?? (current?.status === 'confirmed' && current?.photo?.url ? current.photo : null);
 
 
 // passProblem = «por qué no se puede marcar en esa verificación», o null. La segunda revisa lo que dejó la
