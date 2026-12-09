@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
     spanSeconds, rotationHour, weekdayOf, weekOf, listMonths, OPERATIONAL_HOURS, describe, createRotationAnalytics,
     forecastDaily, backtestForecast, projectMonth, forecastReport, forecastHistoryStart, hourProfile, peakHoursOf,
-    reportDay, countOf, monthlyFromReports, monthlyFromRotations, combineMonthly, alertsBreakdown,
+    reportDay, countOf, monthlyFromReports, monthlyFromRotations, combineMonthly, alertsBreakdown, reportDays, reportVolume,
     queryProblem, createQuery, MAX_SERIES, OTHER_KEY, listDays, addDays,
 } from '../src/apiServises/rotationAnalytics/rotationAnalytics.lib.js';
 import { analyticsQueryValidate, customQueryValidate, historyQueryValidate, forecastQueryValidate, MAX_ANALYTICS_DAYS } from '../src/apiServises/rotationAnalytics/rotationAnalytics.schema.js';
@@ -244,6 +244,39 @@ test('los informes: las dos formas de fecha, números en texto y el informe rehe
     assert.equal(combined.reports['2026'][2], 2);
     assert.equal(combined.total['2025'][11], 7);
     assert.equal(combined.byEstablishment.length, 2);
+});
+
+test('el tablero cuenta las rotaciones de cada día desde el resumen de los informes', () => {
+    const entries = reportDays([
+        { establishment: LOCAL_A, date: '2026-12-01', shift: 'day', salon: '40', bar: 2 },
+        { establishment: LOCAL_A, date: '12-01-2026', shift: 'day', salon: 9, bar: 0 },     // el rehecho a medias
+        { establishment: LOCAL_A, date: '2026-12-01', shift: 'night', salon: 30, bar: 0 },
+        { establishment: LOCAL_B, date: '2026-12-01', shift: 'all', salon: 10, bar: 0 },
+        { establishment: LOCAL_A, date: '2026-12-03', shift: 'day', salon: 0, bar: 0 },     // informe sin mesas
+        { establishment: LOCAL_A, date: '2026-11-29', shift: 'day', salon: 25, bar: 0 },    // periodo anterior
+        { establishment: LOCAL_A, date: '2026-11-27', shift: 'day', salon: 99, bar: 0 },    // fuera de los dos
+        { establishment: null, date: '2026-12-02', shift: 'day', salon: 50, bar: 0 },       // sin local
+    ]);
+    assert.equal(entries.length, 6, 'el rehecho cuenta una vez y el que no tiene local no cuenta');
+
+    const days = ['2026-12-01', '2026-12-02', '2026-12-03'];
+    const volume = reportVolume(entries, { days, previousFrom: '2026-11-28', previousTo: '2026-11-30' });
+    assert.deepEqual(volume.daily, [82, null, 0], 'sin informe es null; un informe sin mesas es 0');
+    assert.deepEqual(volume.reports, [3, 0, 1]);
+    assert.equal(volume.rotations, 82);
+    assert.equal(volume.activeDays, 1);
+    assert.equal(volume.perActiveDay, 82);
+    assert.deepEqual(volume.peakDay, { day: '2026-12-01', rotations: 82 });
+    assert.deepEqual(volume.previous, { rotations: 25, activeDays: 1 });
+
+    const day = reportVolume(entries, { days, previousFrom: '2026-11-28', previousTo: '2026-11-30', shift: 'day' });
+    assert.deepEqual(day.daily, [42, null, 0], 'con turno no entra el nocturno ni el de turno único');
+    assert.deepEqual(day.previous, { rotations: 25, activeDays: 1 });
+
+    const empty = reportVolume([], { days });
+    assert.deepEqual(empty.daily, [null, null, null]);
+    assert.equal(empty.peakDay, null);
+    assert.equal(empty.perActiveDay, null);
 });
 
 test('las rotaciones por mes se combinan igual que los informes', () => {

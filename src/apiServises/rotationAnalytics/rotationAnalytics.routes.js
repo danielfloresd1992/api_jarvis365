@@ -21,7 +21,8 @@ const routerRotationAnalytics = express.Router();
 //       El tablero del rango: totales y su periodo anterior, la serie por día (también de cada local), el mapa de
 //       calor día × hora, horas y días pico, las duraciones (primera atención, limpieza, estancia), las etapas de los
 //       pedidos, cada plato, las incidencias (demoras y avisos reportados, abandonadas, recuperadas), cada local, las
-//       mesas con más rotaciones y los gerentes con más toques.
+//       mesas con más rotaciones y los gerentes con más toques. En `reports`, las rotaciones de cada día según el
+//       resumen de los informes diarios, con su periodo anterior (null si no se pudieron leer).
 //
 //   GET /rotation/analytics/history?establishments=&years=2024,2025,2026
 //       Las rotaciones de cada mes de esos años (por defecto, este y los dos anteriores, como mucho 6): desde los

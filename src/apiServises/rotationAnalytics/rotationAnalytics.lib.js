@@ -688,25 +688,80 @@ export function reportDay(value) {
     return us ? `${us[3]}-${us[1]}-${us[2]}` : null;
 }
 
-// monthlyFromReports = «las rotaciones de cada mes, por local y año», de los informes con su hoja de resumen ya leída
-// Recibe [{ establishment, date, shift, salon, bar }]. Un mismo local, día y turno con dos informes (uno rehecho)
-// cuenta una vez, el de más mesas: el rehecho a medias no debe restar. Devuelve una entrada por local y año:
-// [{ establishment, year, total: [12 meses], reports: [12 meses] }]; `reports` dice cuántos informes hubo en cada
-// mes, para que la pantalla avise de los meses incompletos. Es por local y año para que el controlador la guarde
-// así en su caché.
-export function monthlyFromReports(rows) {
+// reportDays = «cada informe diario, contado una vez»: de [{ establishment, date, shift, salon, bar }] (su hoja de
+// resumen ya leída) saca [{ establishment, day, shift, count }], con count = las mesas del salón más las filas de la
+// barra. Un mismo local, día y turno con dos informes (uno rehecho) cuenta una vez, el de más mesas: el rehecho a
+// medias no debe restar. Sin día legible o sin local, el informe no cuenta.
+export function reportDays(rows) {
     const unique = new Map();
     for (const row of rows ?? []) {
         const day = reportDay(row.date);
         if (!day || !row.establishment) continue;
-        const key = `${row.establishment}|${day}|${row.shift ?? ''}`;
+        const shift = row.shift ?? '';
+        const key = `${row.establishment}|${day}|${shift}`;
         const count = countOf(row.salon) + countOf(row.bar);
         const before = unique.get(key);
-        if (!before || count > before.count) unique.set(key, { establishment: String(row.establishment), day, count });
+        if (!before || count > before.count) unique.set(key, { establishment: String(row.establishment), day, shift, count });
     }
+    return [...unique.values()];
+}
 
+// reportVolume = «las rotaciones de un rango según el resumen de los informes diarios», para el tablero. Recibe lo
+// de reportDays y devuelve:
+// - daily: una cifra por día de `days`, alineada con la serie del tablero. null = ese día no hay ningún informe (no
+//   se sabe cuántas hubo: no es cero).
+// - reports: cuántos informes hubo cada día (dos en un local de dos turnos; menos, si falta uno).
+// - rotations, activeDays (los días con rotaciones), perActiveDay y peakDay (el de más rotaciones; el primero si empatan).
+// - previous: del periodo anterior (previousFrom a previousTo), el total y sus días con rotaciones.
+// Con turno ('day' | 'night') solo cuentan los informes de ese turno: el de turno único ('all') no se puede partir.
+export function reportVolume(entries, { days, previousFrom = null, previousTo = null, shift = null }) {
+    const inRange = new Set(days);
+    const byDay = new Map();
+    const previous = { rotations: 0, activeDays: 0 };
+    const previousDays = new Set();
+    for (const entry of entries ?? []) {
+        if (shift && entry.shift !== shift) continue;
+        if (inRange.has(entry.day)) {
+            const day = byDay.get(entry.day) ?? { count: 0, reports: 0 };
+            day.count += entry.count;
+            day.reports += 1;
+            byDay.set(entry.day, day);
+        } else if (previousFrom && previousTo && entry.day >= previousFrom && entry.day <= previousTo) {
+            previous.rotations += entry.count;
+            if (entry.count > 0) previousDays.add(entry.day);
+        }
+    }
+    previous.activeDays = previousDays.size;
+
+    const daily = days.map(day => byDay.get(day)?.count ?? null);
+    let rotations = 0;
+    let activeDays = 0;
+    let peakDay = null;
+    daily.forEach((count, index) => {
+        if (!count) return;
+        rotations += count;
+        activeDays += 1;
+        if (!peakDay || count > peakDay.rotations) peakDay = { day: days[index], rotations: count };
+    });
+    return {
+        daily,
+        reports: days.map(day => byDay.get(day)?.reports ?? 0),
+        rotations,
+        activeDays,
+        perActiveDay: activeDays ? round1(rotations / activeDays) : null,
+        peakDay,
+        previous,
+    };
+}
+
+// monthlyFromReports = «las rotaciones de cada mes, por local y año», de los informes con su hoja de resumen ya leída
+// Recibe [{ establishment, date, shift, salon, bar }] y cuenta cada informe una vez (reportDays). Devuelve una
+// entrada por local y año: [{ establishment, year, total: [12 meses], reports: [12 meses] }]; `reports` dice cuántos
+// informes hubo en cada mes, para que la pantalla avise de los meses incompletos. Es por local y año para que el
+// controlador la guarde así en su caché.
+export function monthlyFromReports(rows) {
     const entries = new Map();
-    for (const { establishment, day, count } of unique.values()) {
+    for (const { establishment, day, count } of reportDays(rows)) {
         const year = Number(day.slice(0, 4));
         const month = Number(day.slice(5, 7)) - 1;
         const key = `${establishment}|${year}`;

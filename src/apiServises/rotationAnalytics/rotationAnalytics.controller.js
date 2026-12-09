@@ -11,8 +11,8 @@ import { dayToDate } from '../rotation/rotation.schema.js';
 import { allowedLocalIds, forbidden } from '../access/access.middleware.js';
 import { analyticsQueryValidate, historyQueryValidate, forecastQueryValidate, customQueryValidate } from './rotationAnalytics.schema.js';
 import {
-    REPORT_TZ, addDays, dayKey, weekdayOf, createRotationAnalytics, createQuery, queryProblem, forecastReport, forecastHistoryStart,
-    hourProfile, peakHoursOf, monthlyFromReports, monthlyFromRotations, combineMonthly, alertsBreakdown,
+    REPORT_TZ, addDays, dayKey, listDays, weekdayOf, createRotationAnalytics, createQuery, queryProblem, forecastReport, forecastHistoryStart,
+    hourProfile, peakHoursOf, monthlyFromReports, monthlyFromRotations, combineMonthly, alertsBreakdown, reportDays, reportVolume,
 } from './rotationAnalytics.lib.js';
 
 
@@ -101,20 +101,26 @@ const namesOf = (locals) => new Map(locals.map(local => [local._id, local]));
 // GET /rotation/analytics?establishments=<id,id>&from=AAAA-MM-DD&to=AAAA-MM-DD&shift=day|night
 // El tablero de un rango: totales, la serie por día (con cada local), el mapa de calor, las duraciones, los platos,
 // las incidencias, las mesas y los gerentes (createRotationAnalytics). Trae además lo mismo contado del periodo
-// anterior del mismo largo, para decir cuánto cambió.
+// anterior del mismo largo, para decir cuánto cambió, y las rotaciones según el resumen de los informes diarios
+// (`reports`, reportVolume; null si no se pudieron leer).
 controller.getAnalytics = async (req, res) => {
     const query = await analyticsQueryValidate.validate(req.query, OPTIONS);
     const locals = await scopeOf(req.access, query.establishments);
     if (!locals) return forbidden(res);
     const { from, to } = rangeOf(query);
 
-    const analytics = createRotationAnalytics({ from, to });
-    await stream(rotationFilter(locals, from, to, query.shift), analytics);
-    const result = analytics.result();
-
     // El periodo anterior, del mismo largo: solo lo que se compara en las cifras de arriba
+    const days = listDays(from, to);
     const previousTo = addDays(from, -1);
-    const previousFrom = addDays(from, -result.days);
+    const previousFrom = addDays(from, -days.length);
+
+    // Las rotaciones de Mesas y los informes diarios se leen a la vez: son colecciones distintas
+    const analytics = createRotationAnalytics({ from, to });
+    const [, reports] = await Promise.all([
+        stream(rotationFilter(locals, from, to, query.shift), analytics),
+        reportVolumeOf(locals, { days, previousFrom, previousTo, shift: query.shift ?? null }),
+    ]);
+    const result = analytics.result();
     const [previous] = await RotationModel.aggregate([
         { $match: { ...rotationFilter(locals, previousFrom, previousTo, query.shift), ...NOT_TAKE_OUT } },
         {
@@ -137,6 +143,7 @@ controller.getAnalytics = async (req, res) => {
         shift: query.shift ?? null,
         scope: { establishments: locals.length },
         previous: { from: previousFrom, to: previousTo, rotations: 0, firstTouches: 0, delayed: 0, activeDays: 0, ...previous },
+        reports,
         establishments: result.establishments.map(row => ({ ...row, ...named(row._id) })),
         tables: result.tables.map(row => ({ ...row, establishmentName: names.get(row.establishment)?.name ?? '' })),
         managers: result.managers.map(row => ({ ...row, establishmentName: names.get(row.establishment)?.name ?? '' })),
@@ -199,6 +206,51 @@ async function readReportYear(locals, year) {
         if (!summary || !establishment) return [];
         return [{ establishment, date: document.date, shift: document.shift, salon: summary.salon, bar: summary.bar }];
     });
+}
+
+// REPORT_DAYS_CACHE = «los informes ya leídos y contados (reportDays), por local y año», para el tablero: lo pide en
+// cada consulta y un año de informes de muchos locales es caro. Mismos plazos que HISTORY_CACHE; guarda un informe por
+// día y turno (no 12 meses sumados), por eso guarda menos.
+const REPORT_DAYS_CACHE = new Map();
+const REPORT_DAYS_CACHE_MAX = 600;
+
+// reportDayEntries = «los informes contados de esos locales en esos años» (reportDays), de la caché o leídos
+async function reportDayEntries(locals, years, currentYear) {
+    const now = Date.now();
+    const entries = [];
+    for (const year of years) {
+        const ttl = year < currentYear ? HISTORY_TTL_PAST : HISTORY_TTL_CURRENT;
+        const missing = [];
+        for (const local of locals) {
+            const hit = REPORT_DAYS_CACHE.get(`${local._id}|${year}`);
+            if (hit && now - hit.at < ttl) { for (const entry of hit.days) entries.push(entry); }
+            else missing.push(local);
+        }
+        if (!missing.length) continue;
+        const byLocal = new Map(missing.map(local => [local._id, []]));
+        for (const entry of reportDays(await readReportYear(missing, year))) {
+            byLocal.get(entry.establishment)?.push(entry);
+            entries.push(entry);
+        }
+        if (REPORT_DAYS_CACHE.size > REPORT_DAYS_CACHE_MAX) REPORT_DAYS_CACHE.clear();
+        for (const [id, days] of byLocal) REPORT_DAYS_CACHE.set(`${id}|${year}`, { at: now, days });
+    }
+    return entries;
+}
+
+// reportVolumeOf = «las rotaciones del tablero según el resumen de los informes diarios» (reportVolume), del rango y
+// de su periodo anterior. null si no se pudieron leer: el tablero sigue con lo de Mesas en vez de caerse entero.
+async function reportVolumeOf(locals, { days, previousFrom, previousTo, shift }) {
+    if (!locals.length) return reportVolume([], { days, previousFrom, previousTo, shift });
+    try {
+        const currentYear = Number(todayKey().slice(0, 4));
+        const years = [];
+        for (let year = Number(previousFrom.slice(0, 4)); year <= Math.min(Number(days[days.length - 1].slice(0, 4)), currentYear); year += 1) years.push(year);
+        return reportVolume(await reportDayEntries(locals, years, currentYear), { days, previousFrom, previousTo, shift });
+    } catch (error) {
+        console.error('[rotationAnalytics] no se pudieron leer los informes diarios del tablero:', error?.message ?? error);
+        return null;
+    }
 }
 
 // reportEntries = «las entradas por local y año de los informes» (monthlyFromReports), de la caché o leídas
