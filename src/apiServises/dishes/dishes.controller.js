@@ -13,24 +13,29 @@ controller.setDishe = asyncHandler(async (req, res) => {
     const idLocaLQuery = req.query.id;
 
     const bodyValidate = await dishesSchema.validate(req.body, {
-    abortEarly: false
+        abortEarly: false,
+        stripUnknown: true
     });
+
+    const establishmentExists = await LocalModel.exists({ _id: idLocaLQuery });
+    if (!establishmentExists) {
+        return res.status(404).json({ error: 'Establishment not found', message: 'El establecimiento no existe', status: 404 });
+    }
 
     const createDish = new DishesSchema(bodyValidate);
     await createDish.save();
 
+    const establishmentUpdate = await LocalModel.findByIdAndUpdate(
+        idLocaLQuery,
+        { $addToSet: { dishes: createDish._id } },
+        { new: true }
+    );
 
-    const establishment = await LocalModel.findById(idLocaLQuery);
-    establishment.dishes ? establishment.dishes.push(createDish.id) : establishment.dishes = [createDish.id];
-
-    const establishmentUpdate = await establishment.save();
     return res.status(200).json({
-    message: 'The resource was successfully create',
-    newDish: createDish,
-    establishment: establishmentUpdate
+        message: 'The resource was successfully create',
+        newDish: createDish,
+        establishment: establishmentUpdate
     });
-
-
 }), 
 
 
@@ -79,18 +84,19 @@ controller.putDish = asyncHandler(async (req, res) => {
     const { id } = req.params;
 
     if (!Types.ObjectId.isValid(id)) return res.status(400).json({
-        error: 'The objectId of the dish parameter is invalid'
+        error: 'The objectId of the dish parameter is invalid',
+        message: 'El identificador del plato no es válido'
     });
-
 
     const dataValidate = await dishesSchema.validate(req.body, {
-        abortEarly: false
+        abortEarly: false,
+        stripUnknown: true
     });
 
-    const result = await DishesSchema.findByIdAndUpdate(id, dataValidate);
+    const result = await DishesSchema.findByIdAndUpdate(id, dataValidate, { new: true });
 
-    if(!result) return res.json({ data: result,status: 200 });
-    return res.status(404).json({error: 'Document not found',status: 404});
+    if (!result) return res.status(404).json({ error: 'Document not found', message: 'El plato no existe', status: 404 });
+    return res.status(200).json({ data: result, status: 200 });
 }), 
 
 
@@ -112,12 +118,16 @@ controller.deleteDishComplete = async (req, res) => {
         });
 
 
-        const establishment = await LocalModel.findById(idEstablishment).select('-img');
+        const result = await LocalModel.findByIdAndUpdate(
+            idEstablishment,
+            { $pull: { dishes: dish } },
+            { new: true }
+        ).select('-img');
 
-        const dishSeleted = establishment.dishes.filter(a => a.toString() !== dish);
-        establishment.dishes = dishSeleted;
-
-        const result = await establishment.save();
+        if (!result) return res.status(404).json({
+            error: 'Establishment not found',
+            message: 'El establecimiento no existe'
+        });
 
         return res.status(200).json({
             message: 'The resource was successfully deleted',
