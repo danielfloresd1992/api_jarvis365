@@ -214,6 +214,8 @@ async function pushNotification(doc, app) {
             const text = payload.i18n?.[subscription.lang === 'en' ? 'en' : 'es'] || payload.i18n?.es || {};
             return {
                 id: String(payload._id),
+                type: payload.type,
+                resourceId: payload.resource?.id ? String(payload.resource.id) : null,
                 title: text.title || '',
                 body: text.body || '',
                 tag: `${payload.type}:${payload.resource?.id ?? payload._id}`,

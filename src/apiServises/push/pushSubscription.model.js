@@ -19,11 +19,15 @@ const PushSubscriptionSchema = new mongoose.Schema({
     user: { type: mongoose.Schema.Types.ObjectId, ref: 'user', required: true, index: true },
     // De qué app es: los avisos de insights365 solo van a sus suscripciones
     app: { type: String, enum: ['insights365'], required: true, index: true },
+    // Canal del dispositivo: 'web' (VAPID / Web Push) o 'expo' (app móvil iOS/Android)
+    kind: { type: String, enum: ['web', 'expo'], default: 'web', index: true },
+    // En web es la URL de push del navegador; en móvil es el ExponentPushToken[...]
     endpoint: { type: String, required: true, unique: true },
     keys: {
-        p256dh: { type: String, required: true },
-        auth: { type: String, required: true },
+        p256dh: { type: String, default: '' },
+        auth: { type: String, default: '' },
     },
+    platform: { type: String, enum: ['web', 'ios', 'android'], default: 'web' },
     // En qué idioma se le escribe ('es' | 'en'): el que tenía la app al activar
     lang: { type: String, enum: ['es', 'en'], default: 'es' },
     userAgent: { type: String, default: '' },

@@ -14,12 +14,12 @@ process.env.VAPID_SUBJECT = 'https://jarvis365.net';
 
 const { default: PushSubscriptionModel } = await import('../src/apiServises/push/pushSubscription.model.js');
 const { default: NotificationModel } = await import('../src/apiServises/notification/notification.model.js');
-const { pushPublicKey, sendPushToUsers } = await import('../src/apiServises/push/push.service.js');
+const { pushPublicKey, sendPushToUsers, setExpoPushSender } = await import('../src/apiServises/push/push.service.js');
 const { notify } = await import('../src/apiServises/notification/index.js');
 
-const subscriptions = [
-    { _id: 's1', user: 'u1', app: 'insights365', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: 'p', auth: 'a' }, lang: 'en' },
-    { _id: 's2', user: 'u2', app: 'insights365', endpoint: 'https://updates.push.services.mozilla.com/wpush/v2/def', keys: { p256dh: 'p', auth: 'a' }, lang: 'es' },
+const subscriptions: any[] = [
+    { _id: 's1', user: 'u1', app: 'insights365', kind: 'web', endpoint: 'https://fcm.googleapis.com/fcm/send/abc', keys: { p256dh: 'p', auth: 'a' }, lang: 'en' },
+    { _id: 's2', user: 'u2', app: 'insights365', kind: 'web', endpoint: 'https://updates.push.services.mozilla.com/wpush/v2/def', keys: { p256dh: 'p', auth: 'a' }, lang: 'es' },
 ];
 let findQuery: any = null;
 const deleted: string[] = [];
@@ -89,4 +89,31 @@ test('un aviso del equipo (sin push en su estrategia) no sale por push', async (
     await notify({ type: 'establishment.created', actor: { resolved: true, name: 'Ana', surName: 'B' }, resource: { kind: 'establishment', name: 'X' } });
     await wait();
     assert.equal(sentTo.length, 0);
+});
+
+test('los tokens móviles de Expo salen por Expo Push y los DeviceNotRegistered se borran', async () => {
+    const expoBatches: any[][] = [];
+    setExpoPushSender(async (messages: any[]) => {
+        expoBatches.push(messages);
+        return messages.map((msg: any) =>
+            msg.to.includes('dead')
+                ? { status: 'error', details: { error: 'DeviceNotRegistered' } }
+                : { status: 'ok', id: 'ticket-1' },
+        );
+    });
+    subscriptions.push(
+        { _id: 'e1', user: 'u3', app: 'insights365', kind: 'expo', endpoint: 'ExponentPushToken[liveDevice12345]', lang: 'es' },
+        { _id: 'e2', user: 'u3', app: 'insights365', kind: 'expo', endpoint: 'ExponentPushToken[deadDevice12345]', lang: 'es' },
+    );
+    deleted.length = 0;
+    const result = await sendPushToUsers(['u3'], 'insights365', () => ({ title: 'Reporte listo', body: 'Turno diurno' }));
+    subscriptions.splice(2, 2);
+    setExpoPushSender(null);
+
+    assert.deepEqual(result, { sent: 1, removed: 1 });
+    assert.deepEqual(deleted, ['e2']);
+    assert.equal(expoBatches.length, 1);
+    assert.equal(expoBatches[0].length, 2);
+    assert.equal(expoBatches[0][0].title, 'Reporte listo');
+    assert.equal(expoBatches[0][0].channelId, 'insights365-alerts');
 });
