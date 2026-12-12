@@ -6,6 +6,8 @@ import { applyEdit, addTouchTo, removeTouchFrom, addProcessTo, abandonedOf, oper
 import { emitRotation, emitRotationSync, emitRotationRemoved, notifyOpen } from './rotation.socket.js';
 import ShiftVerificationModel from '../shiftVerification/shiftVerification.model.js';
 import { decideServerFields, verificationsOf } from './touchRank.service.js';
+import { LOCKED_CODE, closedMessage, createProblem, openRemovalProblem, shiftEditProblem, holdClosedShift, blankOf } from './shiftLock.lib.js';
+import { lockStateOf } from './shiftLock.service.js';
 import { operationalDateOf } from '../dvrFailure/dvrFailure.lib.js';
 import { allowedLocalIds, canSeeLocalId, forbidden } from '../access/access.middleware.js';
 
@@ -37,12 +39,28 @@ const wasRemoved = (establishment, clientId) => RotationRemovalModel.exists({ es
 // gone = «no se crea: se eliminó» (410). Jarvis-express365 la quita entonces también de su pantalla
 const gone = (res, clientId) => res.status(410).json({ status: 410, error: 'Gone', message: REMOVED_MESSAGE, clientId, removed: true });
 
-// refuse = «no se hace el cambio» (editProblem: 423, lo verificado), con el porqué y la rotación como está: Jarvis la
-// vuelve a poner en pantalla
-const refuse = async (res, problem, rotation) => {
-    await rotation.populate(PEOPLE);
-    return res.status(problem.status).json({ status: problem.status, error: problem.status === 403 ? 'Forbidden' : 'Locked', message: problem.message, rotation });
+// refuse = «no se hace el cambio» (editProblem o shiftLock: 423), con el porqué y, si existe, la rotación como está:
+// Jarvis la vuelve a poner en pantalla
+const refuse = async (res, problem, rotation = null) => {
+    const payload = {
+        status: problem.status,
+        error: problem.status === 403 ? 'Forbidden' : 'Locked',
+        message: problem.message,
+    };
+    if (problem.code) payload.code = problem.code;
+    if (problem.shift) payload.shift = problem.shift;
+    if (problem.closedAt !== undefined) payload.closedAt = problem.closedAt;
+    if (rotation) {
+        await rotation.populate(PEOPLE);
+        payload.rotation = rotation;
+    }
+    return res.status(problem.status).json(payload);
 };
+
+// heldPayload = «aviso extra cuando holdClosedShift dejó sin tocar lo de un turno cerrado» en la subida de Mesas
+const heldPayload = (closure) => (closure
+    ? { code: LOCKED_CODE, shift: closure.shift, closedAt: closure.at ?? null, message: closedMessage(closure, 'held') }
+    : {});
 
 
 // decideShift = «poner en la rotación, y en sus toques, lo que decide el servidor» (decideServerFields, en
@@ -88,8 +106,12 @@ controller.setRotation = async (req, res) => {
 
     const open = await RotationModel.findOne({ establishment: rotationValidated.establishment, clientId: rotationValidated.clientId, status: 'open' });
     if (open) {
-        applySync(open, { ...rotationValidated, status: 'closed', clientUpdatedAt: null }, syncContext(rotationValidated, req.session.userId));
-        await decideShift(open);
+        const verifications = await verificationsOf(open._id);
+        const lockState = await lockStateOf(open.establishment, open.operationalDate);
+        const { incoming: afterVerified } = holdVerified(open, { ...rotationValidated, status: 'closed', clientUpdatedAt: null }, await lockFor(open, verifications));
+        const { incoming: kept } = holdClosedShift(open, afterVerified, lockState);
+        applySync(open, kept, syncContext(kept, req.session.userId));
+        await decideShift(open, verifications);
         await open.save();
         emitRotationSync('upsert', { establishment: rotationValidated.establishment, clientId: rotationValidated.clientId, rotationId: open._id });
         emitRotation('post', open);
@@ -103,8 +125,13 @@ controller.setRotation = async (req, res) => {
 
     //  Su día operativo es el que vio el equipo, y 'abandoned' dice si se guarda después de él (syncContext). Los
     //  días mismos no se guardan aparte: ya están en operationalDate y en la marca.
-    const { day, today, ...fields } = rotationValidated;
     const { operationalDate, abandoned } = syncContext(rotationValidated, req.session.userId);
+    const lockState = await lockStateOf(rotationValidated.establishment, operationalDate);
+    const problem = createProblem(rotationValidated, lockState);
+    if (problem) return refuse(res, problem);
+
+    const { incoming: kept } = holdClosedShift(blankOf(rotationValidated, lockState), rotationValidated, lockState);
+    const { day, today, ...fields } = kept;
 
     const rotation = new RotationModel({
         ...fields,
@@ -224,15 +251,21 @@ controller.syncRotation = async (req, res) => {
     if (outcome === 'create' && await wasRemoved(establishment, clientId)) return gone(res, clientId);
 
     if (outcome === 'create') {
+        const context = syncContext(incoming, req.session.userId);
+        const lockState = await lockStateOf(establishment, context.operationalDate);
+        const problem = createProblem(incoming, lockState);
+        if (problem) return refuse(res, problem);
+
+        const { incoming: kept, held: shiftHeld, closure } = holdClosedShift(blankOf(incoming, lockState), incoming, lockState);
         const created = new RotationModel({ establishment, clientId, createdBy: req.session.userId });
-        applySync(created, { ...incoming, deviceId: incoming.deviceId ?? requestDevice(req.headers) }, syncContext(incoming, req.session.userId));
+        applySync(created, { ...kept, deviceId: kept.deviceId ?? requestDevice(req.headers) }, syncContext(kept, req.session.userId));
         const shiftDecided = await decideShift(created);
         try {
             await created.save();
             emitRotationSync('upsert', { establishment, clientId, rotationId: created._id });
             if (created.status === 'closed') emitRotation('post', created);
             await created.populate(PEOPLE);
-            return res.status(201).json({ outcome, rotation: created, held: shiftDecided });
+            return res.status(201).json({ outcome, rotation: created, held: shiftHeld || shiftDecided, ...heldPayload(closure) });
         }
         catch (error) {
             if (error?.code !== 11000) throw error;
@@ -254,7 +287,9 @@ controller.syncRotation = async (req, res) => {
 
     const rotation = existing;
     const verifications = await verificationsOf(rotation._id);
-    const { incoming: kept, held } = holdVerified(rotation, incoming, await lockFor(rotation, verifications));
+    const lockState = await lockStateOf(rotation.establishment, rotation.operationalDate);
+    const { incoming: afterVerified, held: verifiedHeld } = holdVerified(rotation, incoming, await lockFor(rotation, verifications));
+    const { incoming: kept, held: shiftHeld, closure } = holdClosedShift(rotation, afterVerified, lockState);
     applySync(rotation, kept, syncContext(kept, req.session.userId));
     //  El turno lo decide el servidor: si Mesas mandó otro, recibe la del servidor (held), como con lo verificado. El
     //  primer toque también, con las mismas verificaciones
@@ -266,7 +301,7 @@ controller.syncRotation = async (req, res) => {
     if (rotation.status === 'closed') emitRotation('post', rotation);
 
     await rotation.populate(PEOPLE);
-    return res.status(200).json({ outcome, rotation, held: held || shiftDecided });
+    return res.status(200).json({ outcome, rotation, held: verifiedHeld || shiftHeld || shiftDecided, ...heldPayload(closure) });
 };
 
 
@@ -302,6 +337,9 @@ controller.removeOpenRotation = async (req, res) => {
     if (existing.status !== 'open') {
         return res.status(409).json({ status: 409, error: 'Conflict', message: 'Esta rotación ya está guardada: se corrige desde Registros', clientId });
     }
+
+    const shiftProblem = openRemovalProblem(existing, await lockStateOf(existing.establishment, existing.operationalDate));
+    if (shiftProblem) return refuse(res, shiftProblem, existing);
 
     const lock = await lockFor(existing);
     if (lock.verified || lock.touches.size > 0) {
@@ -339,6 +377,15 @@ controller.editRotation = async (req, res) => {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe una rotación, un proceso o un toque con ese id' });
     }
     const pointed = targetOf(rotation, id);
+    const shiftProblem = shiftEditProblem({
+        rotation,
+        kind: pointed?.kind,
+        target: pointed?.target,
+        body: req.body,
+        lockState: await lockStateOf(rotation.establishment, rotation.operationalDate),
+    });
+    if (shiftProblem) return refuse(res, shiftProblem, rotation);
+
     const problem = editProblem({ lock: await lockFor(rotation), kind: pointed?.kind, targetId: id, fields: Object.keys(req.body ?? {}) });
     if (problem) return refuse(res, problem, rotation);
 
@@ -378,6 +425,14 @@ controller.addTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
+    const shiftProblem = shiftEditProblem({
+        rotation,
+        kind: 'touch',
+        body: req.body,
+        lockState: await lockStateOf(rotation.establishment, rotation.operationalDate),
+    });
+    if (shiftProblem) return refuse(res, shiftProblem, rotation);
+
     await addTouchTo(rotation, req.body, req.session.userId);
     await decideShift(rotation);   //  el turno del toque nuevo, por su hora
     const open = stampServerChange(rotation, req.session.userId);
@@ -407,6 +462,14 @@ controller.removeTouch = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe un toque con ese id' });
     }
+    const shiftProblem = shiftEditProblem({
+        rotation,
+        kind: 'touch',
+        target: rotation.touch.id(id),
+        lockState: await lockStateOf(rotation.establishment, rotation.operationalDate),
+    });
+    if (shiftProblem) return refuse(res, shiftProblem, rotation);
+
     const problem = editProblem({ lock: await lockFor(rotation), kind: 'touch', targetId: id });
     if (problem) return refuse(res, problem, rotation);
 
@@ -441,6 +504,13 @@ controller.addProcess = async (req, res) => {
     if (!rotation) {
         return res.status(404).json({ status: 404, error: 'Not found', message: 'No existe esa rotación' });
     }
+    const shiftProblem = shiftEditProblem({
+        rotation,
+        kind: 'process',
+        lockState: await lockStateOf(rotation.establishment, rotation.operationalDate),
+    });
+    if (shiftProblem) return refuse(res, shiftProblem, rotation);
+
     await addProcessTo(rotation, req.body, req.session.userId);
     const open = stampServerChange(rotation, req.session.userId);
     await rotation.save();
@@ -466,7 +536,7 @@ controller.removeRotation = async (req, res) => {
 
     const id = await rotationTargetValidate.validate(req.params.id);
 
-    const rotation = await RotationModel.findById(id).select('establishment operationalDate status createdBy');
+    const rotation = await RotationModel.findById(id).select('establishment operationalDate status createdBy shift hourOccupies takeOut tableNumber');
     if (!rotation) return res.status(200).json({ removed: false, _id: id });
 
     //  Todas las que la tengan: una que pasa a la noche está también, heredada, en la nocturna
@@ -478,6 +548,13 @@ controller.removeRotation = async (req, res) => {
     if (problem) {
         return res.status(problem.status).json({ status: problem.status, error: problem.status === 403 ? 'Forbidden' : 'Conflict', message: problem.message });
     }
+
+    const shiftProblem = shiftEditProblem({
+        rotation,
+        kind: 'process',
+        lockState: await lockStateOf(rotation.establishment, rotation.operationalDate),
+    });
+    if (shiftProblem) return refuse(res, shiftProblem);
 
     await rotation.deleteOne();
     if (verifications.length > 0) {

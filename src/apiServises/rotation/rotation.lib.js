@@ -488,10 +488,10 @@ export function editProblem({ lock = NO_LOCK, kind = 'rotation', targetId = null
 const TOUCH_FIELDS = ['clientId', 'ref', 'name', 'hourTouch', 'hourTouchFinish', 'createdAt', 'recovered'];
 
 // plainTouch = «un toque guardado, como lo sube Mesas» (sin su _id: keepIds se lo vuelve a poner por su clientId)
-const plainTouch = (touch) => Object.fromEntries(TOUCH_FIELDS.filter(field => touch?.[field] !== undefined).map(field => [field, touch[field]]));
+export const plainTouch = (touch) => Object.fromEntries(TOUCH_FIELDS.filter(field => touch?.[field] !== undefined).map(field => [field, touch[field]]));
 
 // sameTouch = «un toque de Mesas dice lo mismo que el guardado» en lo que se ve: gerente y horas
-const sameTouch = (incoming, stored) => String(incoming?.ref ?? '') === String(stored?.ref ?? '') && (incoming?.name ?? '') === (stored?.name ?? '')
+export const sameTouch = (incoming, stored) => String(incoming?.ref ?? '') === String(stored?.ref ?? '') && (incoming?.name ?? '') === (stored?.name ?? '')
     && (incoming?.hourTouch ?? '') === (stored?.hourTouch ?? '') && (incoming?.hourTouchFinish ?? '') === (stored?.hourTouchFinish ?? '');
 
 // holdVerified = «lo que sube Mesas, sin tocar lo que la verificación dejó fijo» (PUT /rotation/client=)

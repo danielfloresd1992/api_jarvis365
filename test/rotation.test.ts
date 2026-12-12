@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rotationValidate, rotationQueryValidate, rotationTargetValidate, dayToDate, MAX_RANGE_DAYS, SHIFTS, ROTATION_STATUSES, syncValidate, rotationRemoveValidate, editableValidate } from '../src/apiServises/rotation/rotation.schema.js';
 import { applyEdit, correctTouchManager, correctTouchTime, targetOf, isTakeOutTable, rotationEvent, ROTATION_METHODS, PEOPLE, addTouchTo, removeTouchFrom, abandonedOf, operationalDaysOf, syncOutcome, applySync, SYNC_ACTIONS, rotationSyncEvent } from '../src/apiServises/rotation/rotation.lib.js';
+import { LOCKED_CODE, closedShiftsOf, createProblem, openRemovalProblem, shiftEditProblem, holdClosedShift, blankOf } from '../src/apiServises/rotation/shiftLock.lib.js';
 import RotationModel from '../src/apiServises/rotation/rotation.model.js';
 import { operationalDateOf } from '../src/apiServises/dvrFailure/dvrFailure.lib.ts';
 
@@ -1396,4 +1397,133 @@ test('en una rotación de verdad: se decide al guardarla, Mesas no lo puede mand
 
     rotation.touch[0].rank = 'segundo';
     assert.ok(rotation.validateSync()?.errors?.['touch.0.rank'], 'otro valor no vale');
+});
+
+
+// ── CANDADO DE TURNO CERRADO (shiftLock.lib.js) ────────────────────────
+
+const shiftByClock = (hour: string) => {
+    if (!hour) return null;
+    const prefix = Number(hour.slice(0, 2));
+    return prefix >= 8 && prefix < 17 ? 'day' : 'night';
+};
+
+const dayClosedState = () => ({
+    closed: closedShiftsOf([
+        { shift: 'day', firstClosedAt: new Date('2026-12-09T21:30:00.000Z'), firstVerifier: { _id: ID, name: 'Ana', surName: 'Pérez' } },
+        { shift: 'night', firstClosedAt: null, firstVerifier: null },
+    ]),
+    shiftOf: shiftByClock,
+});
+
+test('closedShiftsOf solo guarda los turnos con firstClosedAt y conserva quién cerró', () => {
+    const state = dayClosedState();
+    assert.equal(state.closed.size, 1);
+    assert.equal(state.closed.has('night'), false);
+    assert.deepEqual(state.closed.get('day')?.by, { _id: ID, name: 'Ana', surName: 'Pérez' });
+});
+
+test('createProblem bloquea crear mesas del turno cerrado, pero deja el turno abierto, sin Ocupa y para llevar', () => {
+    const state = dayClosedState();
+    const blocked = createProblem({ tableNumber: '12', hourOccupies: '14:10:00' }, state);
+    assert.equal(blocked?.status, 423);
+    assert.equal(blocked?.code, LOCKED_CODE);
+    assert.equal(blocked?.shift, 'day');
+    assert.match(blocked?.message ?? '', /Ana Pérez/);
+    assert.match(blocked?.message ?? '', /no se guardó/);
+
+    assert.equal(createProblem({ tableNumber: '12', hourOccupies: '18:20:00' }, state), null);
+    assert.equal(createProblem({ tableNumber: '12', hourOccupies: '' }, state), null);
+    assert.equal(createProblem({ tableNumber: 'TO', takeOut: true, hourOccupies: '14:10:00' }, state), null);
+});
+
+test('openRemovalProblem impide quitar de Mesas una rotación abierta de un turno cerrado', () => {
+    const state = dayClosedState();
+    const blocked = openRemovalProblem({ tableNumber: '8', shift: 'day', hourOccupies: '15:00:00' }, state);
+    assert.equal(blocked?.status, 423);
+    assert.equal(blocked?.code, LOCKED_CODE);
+    assert.match(blocked?.message ?? '', /no se quita de Mesas/);
+
+    assert.equal(openRemovalProblem({ tableNumber: '8', shift: 'night', hourOccupies: '18:00:00' }, state), null);
+    assert.equal(openRemovalProblem({ tableNumber: 'TO', takeOut: true, shift: 'day', hourOccupies: '15:00:00' }, state), null);
+});
+
+test('shiftEditProblem congela lo diurno en una rotación heredada pero deja Desocupa, Limpieza y toques nocturnos', () => {
+    const state = dayClosedState();
+    const dayRotation = { tableNumber: '14', shift: 'day', hourOccupies: '16:50:00', breakUp: '', tableCleaning: '' };
+
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'rotation', body: { tableNumber: '15' }, lockState: state })?.status, 423);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'process', lockState: state })?.status, 423);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'rotation', body: { breakUp: '16:58:00' }, lockState: state })?.status, 423);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'rotation', body: { breakUp: '17:20:00' }, lockState: state }), null);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'rotation', body: { tableCleaning: '17:25:00' }, lockState: state }), null);
+
+    // Toque nuevo: diurno bloqueado, nocturno permitido
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'touch', body: { hourTouch: '16:55:00' }, lockState: state })?.status, 423);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'touch', body: { hourTouch: '17:15:00' }, lockState: state }), null);
+
+    // Toque existente: diurno bloqueado, nocturno permitido salvo si se mueve al diurno
+    const nightTouch = { shift: 'night', hourTouch: '17:15:00' };
+    const dayTouch = { shift: 'day', hourTouch: '16:55:00' };
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'touch', target: dayTouch, body: { name: 'Otro' }, lockState: state })?.status, 423);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'touch', target: nightTouch, body: { name: 'Otro' }, lockState: state }), null);
+    assert.equal(shiftEditProblem({ rotation: dayRotation, kind: 'touch', target: nightTouch, body: { hourTouch: '16:55:00' }, lockState: state })?.status, 423);
+
+    // Rotación nocturna: no se puede mover su Ocupa al turno diurno cerrado
+    const nightRotation = { tableNumber: '20', shift: 'night', hourOccupies: '18:00:00' };
+    assert.equal(shiftEditProblem({ rotation: nightRotation, kind: 'rotation', body: { hourOccupies: '16:30:00' }, lockState: state })?.status, 423);
+    assert.equal(shiftEditProblem({ rotation: nightRotation, kind: 'rotation', body: { tableNumber: '21' }, lockState: state }), null);
+});
+
+test('holdClosedShift conserva lo del turno cerrado y deja pasar lo nocturno y el cierre de la mesa', () => {
+    const state = dayClosedState();
+    const stored = {
+        tableNumber: '14',
+        shift: 'day',
+        hourOccupies: '16:50:00',
+        breakUp: '',
+        tableCleaning: '',
+        touch: [{ clientId: 'toque-dia', ref: null, name: 'G1', hourTouch: '16:55:00', shift: 'day' }],
+    };
+    const incoming = {
+        tableNumber: '99',
+        status: 'closed',
+        hourOccupies: '16:50:00',
+        breakUp: '17:18:00',
+        tableCleaning: '17:22:00',
+        touch: [
+            { clientId: 'toque-nuevo-dia', ref: null, name: 'G2', hourTouch: '16:59:00' },
+            { clientId: 'toque-nuevo-noche', ref: null, name: 'G3', hourTouch: '17:10:00' },
+        ],
+    };
+
+    const result = holdClosedShift(stored, incoming, state);
+    assert.equal(result.held, true);
+    assert.equal(result.closure?.shift, 'day');
+    assert.equal(result.incoming.tableNumber, '14', 'la mesa diurna no se pisa');
+    assert.equal(result.incoming.status, 'closed', 'el cierre de la rotación sí pasa');
+    assert.equal(result.incoming.breakUp, '17:18:00', 'la Desocupa nocturna sí pasa');
+    assert.equal(result.incoming.tableCleaning, '17:22:00', 'la Limpieza nocturna sí pasa');
+    assert.deepEqual(
+        result.incoming.touch.map((item: any) => item.clientId).sort(),
+        ['toque-dia', 'toque-nuevo-noche'],
+        'vuelve el toque diurno quitado, se descarta el nuevo diurno y entra el nocturno',
+    );
+});
+
+test('blankOf con holdClosedShift evita que una rotación nueva sin Ocupa o nocturna cuele toques del turno cerrado', () => {
+    const state = dayClosedState();
+    const incoming = {
+        tableNumber: '22',
+        hourOccupies: '18:00:00',
+        breakUp: '',
+        touch: [
+            { clientId: 'colado-dia', ref: null, name: 'G1', hourTouch: '16:40:00' },
+            { clientId: 'valido-noche', ref: null, name: 'G2', hourTouch: '18:10:00' },
+        ],
+    };
+
+    const result = holdClosedShift(blankOf(incoming, state), incoming, state);
+    assert.equal(result.held, true);
+    assert.deepEqual(result.incoming.touch.map((item: any) => item.clientId), ['valido-noche']);
 });
