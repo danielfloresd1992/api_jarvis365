@@ -506,7 +506,17 @@ routerDocument.put(`${nameApi}/document/updatePage/:id`, validateSession, async 
         if (!Types.ObjectId.isValid(id)) return res.status(400).json({ status: 400, error: 'Bad request', message: 'id is inavalid' });
 
         let resulPage = await PageDocument.findById(id);
-        resulPage.data = body.data;
+        if (!resulPage) return res.status(404).json({ status: 404, error: 'Not found', message: 'Page not found' });
+        const incomingData = body.data && typeof body.data === 'object' && body.data.makeup && typeof body.data.makeup === 'object'
+            ? {
+                ...body.data,
+                makeup: Object.fromEntries(
+                    Object.entries(body.data.makeup).map(([rawKey, entry]) => [String(rawKey).replaceAll('.', '__'), entry]),
+                ),
+            }
+            : body.data;
+        resulPage.data = incomingData;
+        resulPage.markModified('data');
         const page_save_result = await resulPage.save();
 
         return res.status(200).json({ status: 200, message: 'ok', data: page_save_result });
