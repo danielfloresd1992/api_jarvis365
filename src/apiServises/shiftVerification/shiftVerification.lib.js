@@ -138,11 +138,11 @@ export function scopeOf(rotation, shift, shiftOf = () => null) {
     return crossesInto(rotation, shift, shiftOf) ? 'carried' : null;
 }
 
-// momentShiftOf = «de qué verificación es una hora de la rotación» (Ocupa, Desocupa o Limpieza): la Ocupa, del turno
-// de la rotación; las otras, del turno en que caen y, vacías, también del de la rotación
+// momentShiftOf = «de qué verificación es una hora de la rotación» (Ocupa, 1ra atención, Desocupa o Limpieza):
+// la Ocupa y la 1ra atención, del turno de la rotación; las otras, del turno en que caen y, vacías, también del de la rotación
 export function momentShiftOf(rotation, field, shiftOf = () => null) {
     const own = shiftOfRotation(rotation);
-    if (field === 'hourOccupies' || !rotation?.[field]) return own;
+    if (field === 'hourOccupies' || field === 'hourFirstAttention' || !rotation?.[field]) return own;
     return shiftOf(rotation[field]) ?? own;
 }
 
@@ -753,7 +753,7 @@ const timeFailureFrom = (originals, blankFails) => (key, current, tolerance) => 
 function scorerOf(shift, shiftOf) {
     const result = {
         percent: null, points: 0, faults: 0,
-        occupies: emptyMoment(), breakUp: emptyMoment(), cleaning: emptyMoment(),
+        occupies: emptyMoment(), firstAttention: emptyMoment(), breakUp: emptyMoment(), cleaning: emptyMoment(),
         touches: emptyMoment(), firstTouches: emptyMoment(), otherTouches: emptyMoment(),
         extra: { rotations: 0, touches: 0 },
     };
@@ -766,10 +766,13 @@ function scorerOf(shift, shiftOf) {
         }
     };
     const addExtra = (kind) => { result.extra[kind] += 1; result.points += 1; result.faults += 1; };
-    //  Una heredada (carried) no pide su Ocupa, que es del turno anterior, ni una Desocupa o Limpieza vacía: esas las
-    //  pide la verificación de su turno. Solo las horas suyas que caen en este.
+    //  Una heredada (carried) no pide su Ocupa ni su 1ra atención, que son del turno anterior, ni una Desocupa o
+    //  Limpieza vacía: esas las pide la verificación de su turno. Solo las horas suyas que caen en este.
     const momentsOf = (rotation, carried = false) => {
         const moments = carried ? [] : [['hourOccupies', result.occupies]];
+        if (!carried && (rotation.hourFirstAttention || rotation.status !== 'open')) {
+            moments.push(['hourFirstAttention', result.firstAttention]);
+        }
         for (const [field, bucket] of [['breakUp', result.breakUp], ['tableCleaning', result.cleaning]]) {
             const time = rotation[field] ?? '';
             //  Cierra en el otro turno (su hora es de allí), o sigue abierta en Mesas sin ella: aquí no se espera

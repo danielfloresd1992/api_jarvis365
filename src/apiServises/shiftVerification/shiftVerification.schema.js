@@ -34,13 +34,18 @@ export const ORIGINS = ['operator', 'verification'];
 //   correctOccupies / correctBreakUp / correctCleaning
 //                                     corrigió la hora de Ocupa, Desocupa o Limpieza de una rotación ('13:50:10' →
 //                                     '13:52:24'; de '' si el operador no la anotó)
-export const HISTORY_ACTIONS = ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime', 'correctOccupies', 'correctBreakUp', 'correctCleaning'];
+export const HISTORY_ACTIONS = ['claim', 'resume', 'take', 'release', 'mark', 'recoverRotation', 'recoverTouch', 'close', 'correctTable', 'correctManager', 'correctTouchTime', 'correctOccupies', 'correctFirstAttention', 'correctBreakUp', 'correctCleaning'];
 
 // MOMENT_ACTIONS = «las horas de una rotación que corrige la verificación, y la línea que deja cada una en el
-// historial» (pedido del usuario, 2026-12-05: «poder corregir el tiempo del ocupa… al igual que desocupa y limpieza»)
-export const MOMENT_ACTIONS = { hourOccupies: 'correctOccupies', breakUp: 'correctBreakUp', tableCleaning: 'correctCleaning' };
+// historial» (Ocupa, 1ra atención, Desocupa y Limpieza)
+export const MOMENT_ACTIONS = {
+    hourOccupies: 'correctOccupies',
+    hourFirstAttention: 'correctFirstAttention',
+    breakUp: 'correctBreakUp',
+    tableCleaning: 'correctCleaning',
+};
 
-// MOMENT_FIELDS = «esas horas»: Ocupa, Desocupa y Limpieza
+// MOMENT_FIELDS = «esas horas»: Ocupa, 1ra atención, Desocupa y Limpieza
 export const MOMENT_FIELDS = Object.keys(MOMENT_ACTIONS);
 
 // DELAY_KINDS = «las demoras de una mesa»: de primera atención (de Ocupa a 1ra atención) y de limpieza (de Desocupa
@@ -205,19 +210,30 @@ export const touchTimeCorrectionValidate = yup.object({
 export const momentTimeCorrectionValidate = yup.object({
     pass: pass(),
     field: yup.string()
-        .oneOf(MOMENT_FIELDS, 'Solo se corrigen las horas de Ocupa, Desocupa y Limpieza')
-        .required('Falta qué hora se corrige: hourOccupies, breakUp o tableCleaning'),
+        .oneOf(MOMENT_FIELDS, 'Solo se corrigen las horas de Ocupa, 1ra atención, Desocupa y Limpieza')
+        .required('Falta qué hora se corrige: hourOccupies, hourFirstAttention, breakUp o tableCleaning'),
     value: clock('Falta la hora corregida (HH:MM:SS)'),
 });
 
 // MOMENT_NAMES = «cómo se llama cada hora», para los mensajes y el historial
-export const MOMENT_NAMES = { hourOccupies: 'Ocupa', breakUp: 'Desocupa', tableCleaning: 'Limpieza' };
+export const MOMENT_NAMES = {
+    hourOccupies: 'Ocupa',
+    hourFirstAttention: '1ra atención',
+    breakUp: 'Desocupa',
+    tableCleaning: 'Limpieza',
+};
 
-// momentOrderProblem = «la hora corregida no va en orden con las otras de la rotación»: Ocupa antes que Desocupa, y
-// Desocupa antes que Limpieza, en el orden del día operativo (la madrugada va después). Las que faltan no cuentan.
-// El mensaje para el 400, o null si va bien.
+// momentOrderProblem = «la hora corregida no va en orden con las otras de la rotación»: Ocupa antes que 1ra atención,
+// 1ra atención antes que Desocupa, y Desocupa antes que Limpieza, en el orden del día operativo (la madrugada va después).
+// Las que faltan no cuentan. El mensaje para el 400, o null si va bien.
 export function momentOrderProblem(rotation, field, value) {
-    const times = { hourOccupies: rotation?.hourOccupies ?? '', breakUp: rotation?.breakUp ?? '', tableCleaning: rotation?.tableCleaning ?? '', [field]: value };
+    const times = {
+        hourOccupies: rotation?.hourOccupies ?? '',
+        hourFirstAttention: rotation?.hourFirstAttention ?? '',
+        breakUp: rotation?.breakUp ?? '',
+        tableCleaning: rotation?.tableCleaning ?? '',
+        [field]: value,
+    };
     const order = MOMENT_FIELDS.map(name => ({ name, at: operationalOrder(times[name]) })).filter(moment => moment.at !== null);
     for (let index = 1; index < order.length; index += 1) {
         if (order[index].at < order[index - 1].at) return `${MOMENT_NAMES[order[index].name]} no puede ir antes de ${MOMENT_NAMES[order[index - 1].name]}`;
